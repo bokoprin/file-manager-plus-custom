@@ -100,16 +100,30 @@ class AppsActivity : AppCompatActivity() {
                         if (li != null) startActivity(li) else Util.toast(this, "起動できません")
                     }
                     getString(R.string.share) -> {
-                        try {
-                            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", r.src)
-                            val i = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/vnd.android.package-archive"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        lifecycleScope.launch {
+                            val uri = withContext(Dispatchers.IO) {
+                                try {
+                                    FileProvider.getUriForFile(this@AppsActivity, "$packageName.fileprovider", r.src)
+                                } catch (_: Throwable) {
+                                    try {
+                                        val tmp = File(cacheDir, "${r.pkg}.apk")
+                                        r.src.inputStream().use { inp -> tmp.outputStream().use { out -> inp.copyTo(out, 65536) } }
+                                        FileProvider.getUriForFile(this@AppsActivity, "$packageName.fileprovider", tmp)
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                }
                             }
-                            startActivity(Intent.createChooser(i, null))
-                        } catch (t: Throwable) {
-                            Util.toast(this, "共有できません")
+                            if (uri != null) {
+                                val i = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/vnd.android.package-archive"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(i, null))
+                            } else {
+                                Util.toast(this@AppsActivity, "共有できません")
+                            }
                         }
                     }
                     getString(R.string.uninstall) -> {

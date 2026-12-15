@@ -53,16 +53,27 @@ class NetworkActivity : AppCompatActivity() {
             .setCancelable(false).create()
         dlg.show()
         lifecycleScope.launch {
-            val raw = withContext(Dispatchers.IO) { FmCore.discover(3000) }
+            val raw = withContext(Dispatchers.IO) {
+                val wm = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+                val lock = wm?.createMulticastLock("fm_mdns")?.apply {
+                    setReferenceCounted(false)
+                    try { acquire() } catch (_: Throwable) {}
+                }
+                try {
+                    FmCore.discover(3000)
+                } finally {
+                    try { if (lock?.isHeld == true) lock.release() } catch (_: Throwable) {}
+                }
+            }
             dlg.dismiss()
             rows.clear()
             for (line in raw.split('\u0002')) {
                 if (line.isEmpty()) continue
                 val p = line.split('\u0001')
-                if (p.size >= 3) rows.add(arrayOf(p[0], p[1], p[2]))
+                if (p.size >= 3) rows.add(arrayOf(FmCore.unesc(p[0]), FmCore.unesc(p[1]), p[2]))
             }
             adapter.notifyDataSetChanged()
-            if (rows.isEmpty()) Util.toast(this@NetworkActivity, "Devices not found")
+            if (rows.isEmpty()) Util.toast(this@NetworkActivity, "デバイスが見つかりません")
         }
     }
 
@@ -78,7 +89,7 @@ class NetworkActivity : AppCompatActivity() {
                 open(o, host)
             }
             "webdav" -> authDialog(kind, host, port)
-            else -> Util.toast(this, "SMB browse is not supported")
+            else -> Util.toast(this, "SMB のブラウズは未対応です")
         }
     }
 
@@ -87,7 +98,7 @@ class NetworkActivity : AppCompatActivity() {
         v.findViewById<TextView>(R.id.inHost).text = host
         v.findViewById<TextView>(R.id.inPort).text = port.toString()
         AlertDialog.Builder(this)
-            .setTitle("$host authentication")
+            .setTitle("$host 認証")
             .setView(v)
             .setPositiveButton(R.string.ok) { _, _ ->
                 val o = JSONObject()
@@ -102,7 +113,7 @@ class NetworkActivity : AppCompatActivity() {
 
     private fun manualDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Manual connection")
+            .setTitle("手動接続")
             .setItems(arrayOf("FTP", "WebDAV")) { _, which ->
                 val type = if (which == 0) "ftp" else "webdav"
                 val v = layoutInflater.inflate(R.layout.dialog_conn, null)
@@ -132,8 +143,8 @@ class NetworkActivity : AppCompatActivity() {
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
-        menu.add(0, 1, 0, "Re-search")
-        menu.add(0, 2, 0, "Manual connection")
+        menu.add(0, 1, 0, "再検索")
+        menu.add(0, 2, 0, "手動接続")
         return true
     }
 

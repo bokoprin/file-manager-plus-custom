@@ -61,9 +61,9 @@ class StorageActivity : AppCompatActivity() {
                 packageManager.getInstalledApplications(0).forEach { ai ->
                     bytes += try {
                         val s = ss?.queryStatsForPackage(uuid, ai.packageName, Process.myUserHandle())
-                        (s?.appBytes ?: 0L) + (s?.dataBytes ?: 0L)
+                        if (s != null) s.appBytes + s.dataBytes else java.io.File(ai.sourceDir).length()
                     } catch (t: Throwable) {
-                        0L
+                        try { java.io.File(ai.sourceDir).length() } catch (_: Throwable) { 0L }
                     }
                 }
                 bytes

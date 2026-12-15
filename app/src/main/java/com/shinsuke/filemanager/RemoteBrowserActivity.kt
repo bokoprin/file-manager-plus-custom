@@ -61,7 +61,7 @@ class RemoteBrowserActivity : AppCompatActivity() {
     private fun load(path: String) {
         cur = path
         supportActionBar?.subtitle = if (path.isEmpty()) "/" else path
-        supportActionBar?.setDisplayHomeAsUpEnabled(stack.isNotEmpty())
+        supportActionBar?.setDisplayHomeAsUpEnabled(true)
         if (loading) return
         loading = true
         lifecycleScope.launch {
@@ -72,6 +72,9 @@ class RemoteBrowserActivity : AppCompatActivity() {
             rows.clear()
             rows.addAll(FmCore.parseEntries(raw))
             adapter.notifyDataSetChanged()
+            if (rows.isEmpty()) {
+                Util.toast(this@RemoteBrowserActivity, "項目がありません（または接続失敗）")
+            }
         }
     }
 

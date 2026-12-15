@@ -167,7 +167,14 @@ class MainActivity : AppCompatActivity() {
                 adapter.update(0, "${Util.formatSize(r[0] - r[1])} / ${Util.formatSize(r[0])}")
             }
             launch {
-                val a = withContext(Dispatchers.IO) {
+                val r = withContext(Dispatchers.IO) {
+                    val dl = File(Util.extRoot, "Download")
+                    if (dl.isDirectory) {
+                        val parts = FmCore.walkStat(dl.absolutePath).split('\u0001')
+                        val bytes = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                        val cnt = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                        if (cnt > 0 || bytes > 0) return@withContext longArrayOf(cnt, bytes)
+                    }
                     Media.aggregate(
                         this@MainActivity,
                         MediaStore.Files.getContentUri("external"),
@@ -175,7 +182,7 @@ class MainActivity : AppCompatActivity() {
                         arrayOf("%/Download/%")
                     )
                 }
-                if (a != null) adapter.update(1, "${Util.formatSize(a[1])} (${a[0]})")
+                if (r != null) adapter.update(1, "${Util.formatSize(r[1])} (${r[0]})")
             }
             launch {
                 val r = withContext(Dispatchers.IO) {
@@ -202,9 +209,9 @@ class MainActivity : AppCompatActivity() {
                     apps.forEach { ai ->
                         bytes += try {
                             val s = ss?.queryStatsForPackage(uuid, ai.packageName, Process.myUserHandle())
-                            (s?.appBytes ?: 0L) + (s?.dataBytes ?: 0L)
+                            if (s != null) s.appBytes + s.dataBytes else File(ai.sourceDir).length()
                         } catch (t: Throwable) {
-                            0L
+                            try { File(ai.sourceDir).length() } catch (_: Throwable) { 0L }
                         }
                     }
                     longArrayOf(apps.size.toLong(), bytes)

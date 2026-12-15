@@ -77,6 +77,14 @@ class FileBrowserActivity : AppCompatActivity() {
         rec.layoutManager = LinearLayoutManager(this)
         adapter = FileAdapter()
         rec.adapter = adapter
+        if (mode == MODE_PICK) {
+            val btn = findViewById<View>(R.id.btnPickHere)
+            btn.visibility = View.VISIBLE
+            btn.setOnClickListener {
+                setResult(RESULT_OK, Intent().putExtra(RESULT_PATH, currentDir.absolutePath))
+                finish()
+            }
+        }
         load(startDir)
     }
 
@@ -87,7 +95,7 @@ class FileBrowserActivity : AppCompatActivity() {
             else -> dir.name.ifEmpty { getString(R.string.app_name) }
         }
         supportActionBar?.subtitle = dir.absolutePath
-        supportActionBar?.setDisplayHomeAsUpEnabled(dir.absolutePath != startDir.absolutePath)
+        supportActionBar?.setDisplayHomeAsUpEnabled(true)
         lifecycleScope.launch {
             val items = when (mode) {
                 MODE_FAVS -> withContext(Dispatchers.IO) {
@@ -106,10 +114,10 @@ class FileBrowserActivity : AppCompatActivity() {
     }
 
     private fun applyQuery() {
-        adapter.submitList(
-            if (query.isEmpty()) fullList
-            else fullList.filter { it.name.contains(query, true) }
-        )
+        val filtered = if (query.isEmpty()) fullList
+        else fullList.filter { it.name.contains(query, true) }
+        adapter.submitList(filtered)
+        findViewById<View>(R.id.empty).visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
     }
 
     private fun reload() {
@@ -118,15 +126,24 @@ class FileBrowserActivity : AppCompatActivity() {
     }
 
     private fun onClickNode(n: Node) {
+        if (actionMode != null) {
+            if (selected.containsKey(n.path)) selected.remove(n.path) else selected[n.path] = n
+            if (selected.isEmpty()) {
+                actionMode?.finish()
+            } else {
+                actionMode?.title = "${selected.size}件"
+                actionMode?.invalidate()
+                adapter.notifyDataSetChanged()
+            }
+            return
+        }
         when (mode) {
             MODE_PICK -> {
-                if (n.isDir) {
-                    setResult(RESULT_OK, Intent().putExtra(RESULT_PATH, n.path))
-                    finish()
-                }
+                if (n.isDir) load(n.file)
             }
             MODE_FAVS -> {
                 if (n.isDir) openBrowser(n.path, MODE_NORMAL)
+                else Util.openFile(this, n.file)
             }
             else -> {
                 if (n.isDir) load(n.file)
@@ -190,14 +207,16 @@ class FileBrowserActivity : AppCompatActivity() {
                         .putExtra(EXTRA_MODE, MODE_PICK))
                 }
                 R.id.act_zip -> {
-                    val f = files.first()
-                    var dest = File(f.parentFile ?: Util.extRoot, f.name + ".zip")
-                    var i = 1
-                    while (dest.exists()) {
-                        dest = File(f.parentFile ?: Util.extRoot, f.name + "($i).zip")
-                        i++
+                    if (files.isNotEmpty()) {
+                        val f = files.first()
+                        var dest = File(f.parentFile ?: Util.extRoot, f.name + ".zip")
+                        var i = 1
+                        while (dest.exists()) {
+                            dest = File(f.parentFile ?: Util.extRoot, f.name + "($i).zip")
+                            i++
+                        }
+                        runZip(files, dest)
                     }
-                    runZip(files, dest)
                 }
                 R.id.act_unzip -> {
                     if (single != null) runUnzip(single.file)
@@ -218,7 +237,8 @@ class FileBrowserActivity : AppCompatActivity() {
                     }
                 }
                 R.id.act_share -> {
-                    if (single != null) shareFile(single.file)
+                    if (files.size == 1) shareFile(files.first())
+                    else if (files.size > 1) shareFiles(files)
                 }
                 R.id.act_delete -> {
                     if (isTrashMode) {
@@ -236,10 +256,13 @@ class FileBrowserActivity : AppCompatActivity() {
                     }
                 }
                 R.id.act_restore -> {
-                    if (single != null) {
+                    if (files.isNotEmpty()) {
                         lifecycleScope.launch {
-                            val ok = FileOps.restore(single.name)
-                            Util.toast(this@FileBrowserActivity, if (ok) "復元しました" else "復元失敗")
+                            var allOk = true
+                            for (f in files) {
+                                if (!FileOps.restore(f.name)) allOk = false
+                            }
+                            Util.toast(this@FileBrowserActivity, if (allOk) "復元しました" else "一部復元失敗")
                             reload()
                         }
                     }
@@ -253,6 +276,7 @@ class FileBrowserActivity : AppCompatActivity() {
         }
 
         override fun onDestroyActionMode(mode: ActionMode) {
+            actionMode = null
             selected.clear()
             adapter.notifyDataSetChanged()
         }
@@ -370,6 +394,32 @@ class FileBrowserActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun shareFiles(files: List<File>) {
+        try {
+            val uris = ArrayList<android.net.Uri>()
+            for (f in files) {
+                if (!f.isDirectory) {
+                    uris.add(FileProvider.getUriForFile(this, packageName + ".fileprovider", f))
+                }
+            }
+            if (uris.isEmpty()) {
+                Util.toast(this, "フォルダは共有できません")
+                return
+            }
+            val i = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(i, null))
+        } catch (t: Throwable) {
+            Util.toast(this, "共有できません")
+        }
+    }
+
+    private fun isInvalidName(name: String): Boolean =
+        name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')
+
     private fun renameDialog(n: Node) {
         val input = android.widget.EditText(this)
         input.setText(n.name)
@@ -379,7 +429,9 @@ class FileBrowserActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton(R.string.ok) { _, _ ->
                 val newName = input.text.toString().trim()
-                if (newName.isNotEmpty() && newName != n.name) {
+                if (isInvalidName(newName)) {
+                    Util.toast(this, "使用できないファイル名です")
+                } else if (newName != n.name) {
                     val target = File(n.file.parentFile, newName)
                     if (target.exists()) Util.toast(this, "同名のファイルが存在します")
                     else if (FmCore.rename(n.file.absolutePath, target.absolutePath)) {
@@ -400,7 +452,9 @@ class FileBrowserActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton(R.string.ok) { _, _ ->
                 val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
+                if (isInvalidName(name)) {
+                    Util.toast(this, "使用できないフォルダ名です")
+                } else {
                     val f = File(currentDir, name)
                     if (f.exists()) Util.toast(this, "同名のフォルダが存在します")
                     else if (FmCore.mkdir(f.absolutePath)) {
@@ -456,7 +510,7 @@ class FileBrowserActivity : AppCompatActivity() {
                 val raw = FmCore.search(currentDir.absolutePath, q, 3000)
                 FmCore.parseEntries(raw).mapNotNull { f ->
                     if (f.size < 4) return@mapNotNull null
-                    val file = File(f[1])
+                    val file = File(FmCore.unesc(f[1]))
                     Node(file, file.isDirectory, f[2].toLongOrNull() ?: 0L, f[3].toLongOrNull() ?: 0L)
                 }
             }
