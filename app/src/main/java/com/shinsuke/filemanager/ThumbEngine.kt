@@ -10,9 +10,8 @@ import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
 import android.widget.ImageView
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
@@ -23,15 +22,14 @@ data class ThumbPrefetchItem(
     val key: String,
     val mode: Int,
     val uri: Uri?,
-    val path: String?
+    val path: String?,
+    val targetSize: Int = 192
 )
 
 object ThumbEngine {
-    private const val THUMB_SIZE = 200
-
     private val l1SizeBytes: Int by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
-        val targetBytes = (maxKb / 6) * 1024
+        val targetBytes = (maxKb / 5) * 1024
         targetBytes.coerceIn(32 * 1024 * 1024, 64 * 1024 * 1024)
     }
 
@@ -57,40 +55,28 @@ object ThumbEngine {
 
     private val prefetchQueue = LinkedBlockingDeque<Runnable>()
     private val prefetchExec = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, prefetchQueue)
+    private val packWriter = Executors.newSingleThreadExecutor()
+    private val warmExec = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var fastScrolling = false
     private val generation = AtomicInteger(0)
     private val prefetchGen = AtomicInteger(0)
+    private val warmGen = AtomicInteger(0)
 
     fun mediaKey(mode: Int, id: Long, path: String?, name: String): String =
         "m:$mode:$id:${path ?: name}"
 
-    fun getCached(key: String): Bitmap? = l1Cache.get(key)
-
-    @Volatile
-    private var diskDir: File? = null
-
-    private val diskWriter = Executors.newSingleThreadExecutor()
-
-    private fun ensureDiskDir(ctx: Context): File {
-        diskDir?.let { return it }
-        val dir = File(ctx.applicationContext.cacheDir, "thumbs")
-        if (!dir.exists()) dir.mkdirs()
-        diskDir = dir
-        return dir
+    private fun bucketFor(targetSize: Int): String = when {
+        targetSize <= 80 -> "S"
+        targetSize <= 128 -> "M"
+        else -> "L"
     }
 
-    private fun diskFileFor(ctx: Context, key: String): File {
-        val md = MessageDigest.getInstance("SHA-1")
-        val digest = md.digest(key.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2 + 4)
-        for (b in digest) {
-            sb.append(String.format("%02x", b))
-        }
-        sb.append(".jpg")
-        return File(ensureDiskDir(ctx), sb.toString())
-    }
+    private fun l1Key(key: String, targetSize: Int): String = "${bucketFor(targetSize)}:$key"
+
+    fun getCached(key: String): Bitmap? =
+        l1Cache.get("L:$key") ?: l1Cache.get("M:$key") ?: l1Cache.get("S:$key")
 
     fun setFastScrolling(fast: Boolean) {
         fastScrolling = fast
@@ -102,8 +88,17 @@ object ThumbEngine {
         lifoQueue.clear()
     }
 
-    fun load(ctx: Context, key: String, mode: Int, iv: ImageView, uri: Uri?, path: String?) {
-        val cached = l1Cache.get(key)
+    fun load(
+        ctx: Context,
+        key: String,
+        mode: Int,
+        iv: ImageView,
+        uri: Uri?,
+        path: String?,
+        targetSize: Int = 192
+    ) {
+        val mk = l1Key(key, targetSize)
+        val cached = l1Cache.get(mk) ?: if (targetSize <= 128) l1Cache.get("L:$key") else null
         if (cached != null) {
             iv.setImageBitmap(cached)
             return
@@ -115,7 +110,7 @@ object ThumbEngine {
         val appCtx = ctx.applicationContext
         workers.execute {
             if (fastScrolling || gen != generation.get() || iv.tag != key) return@execute
-            val bmp = decodeOrFetch(appCtx, key, mode, uri, path) ?: return@execute
+            val bmp = decodeOrFetch(appCtx, key, mode, uri, path, targetSize) ?: return@execute
             if (iv.tag != key) return@execute
             iv.post {
                 if (iv.tag == key) iv.setImageBitmap(bmp)
@@ -133,68 +128,138 @@ object ThumbEngine {
         val pGen = prefetchGen.get()
         val appCtx = ctx.applicationContext
         for (it in items) {
-            if (l1Cache.get(it.key) != null) continue
+            if (l1Cache.get(l1Key(it.key, it.targetSize)) != null) continue
             prefetchExec.execute {
                 if (fastScrolling || gen != generation.get() || pGen != prefetchGen.get()) return@execute
-                decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path)
+                decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path, it.targetSize)
             }
         }
     }
+
+    fun startWarmup(items: List<Pair<String, String>>) {
+        cancelWarmup()
+        if (items.isEmpty()) return
+        val wGen = warmGen.get()
+        warmExec.execute {
+            val prevPri = Thread.currentThread().priority
+            Thread.currentThread().priority = Thread.MIN_PRIORITY
+            try {
+                val sb = StringBuilder(8192)
+                var count = 0
+                for ((key, path) in items) {
+                    if (wGen != warmGen.get()) return@execute
+                    sb.append(escParam(key)).append('\u0001').append(escParam(path)).append('\u0002')
+                    count++
+                    if (count >= 200) {
+                        FmCore.thumbWarmBatch(sb.toString(), 112)
+                        sb.setLength(0)
+                        count = 0
+                    }
+                }
+                if (count > 0 && wGen == warmGen.get()) {
+                    FmCore.thumbWarmBatch(sb.toString(), 112)
+                }
+            } finally {
+                Thread.currentThread().priority = prevPri
+            }
+        }
+    }
+
+    fun cancelWarmup() {
+        warmGen.incrementAndGet()
+        FmCore.thumbWarmCancel()
+    }
+
+    private fun escParam(s: String): String =
+        s.replace("%", "%25")
+            .replace("\u0001", "%01")
+            .replace("\u0002", "%02")
+            .replace("\n", "%0A")
+            .replace("\r", "%0D")
 
     private fun decodeOrFetch(
         appCtx: Context,
         key: String,
         mode: Int,
         uri: Uri?,
-        path: String?
+        path: String?,
+        targetSize: Int
     ): Bitmap? {
-        l1Cache.get(key)?.let { return it }
+        val mk = l1Key(key, targetSize)
+        l1Cache.get(mk)?.let { return it }
 
-        // L2 disk cache
-        val df = try {
-            diskFileFor(appCtx, key)
-        } catch (_: Throwable) {
-            null
-        }
-        if (df != null && df.exists()) {
-            try {
-                val opts = BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.RGB_565
-                }
-                BitmapFactory.decodeFile(df.absolutePath, opts)?.let { bmp ->
-                    l1Cache.put(key, bmp)
-                    return bmp
-                }
-            } catch (_: Throwable) {
+        // L2: Rust single-file lock-free thumb pack
+        val packBytes = FmCore.thumbGet(key)
+        if (packBytes != null && packBytes.isNotEmpty()) {
+            decodeBytesSampled(packBytes, targetSize)?.let { bmp ->
+                l1Cache.put(mk, bmp)
+                return bmp
             }
         }
 
-        // Zero-IPC direct file decode
-        val decoded = decodeDirect(appCtx, mode, uri, path) ?: return null
-        l1Cache.put(key, decoded)
-        if (df != null) {
-            diskWriter.execute {
-                if (!df.exists()) {
-                    try {
-                        FileOutputStream(df).use { out ->
-                            decoded.compress(Bitmap.CompressFormat.JPEG, 78, out)
-                        }
-                    } catch (_: Throwable) {
-                    }
+        // Fast EXIF embedded thumb extraction for images
+        if (mode == MediaBrowserActivity.M_IMAGES && path != null) {
+            val exifBytes = FmCore.extractExifThumb(path)
+            if (exifBytes != null && exifBytes.isNotEmpty()) {
+                decodeBytesSampled(exifBytes, targetSize)?.let { bmp ->
+                    l1Cache.put(mk, bmp)
+                    packWriter.execute { FmCore.thumbPut(key, exifBytes) }
+                    return bmp
                 }
+            }
+        }
+
+        // Direct BitmapFactory / Video thumbnail decode
+        val decoded = decodeDirect(appCtx, mode, uri, path, targetSize) ?: return null
+        l1Cache.put(mk, decoded)
+        packWriter.execute {
+            try {
+                val baos = ByteArrayOutputStream(4096)
+                decoded.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+                val bytes = baos.toByteArray()
+                if (bytes.isNotEmpty()) FmCore.thumbPut(key, bytes)
+            } catch (_: Throwable) {
             }
         }
         return decoded
     }
 
-    private fun decodeDirect(appCtx: Context, mode: Int, uri: Uri?, path: String?): Bitmap? {
+    private fun decodeBytesSampled(bytes: ByteArray, targetSize: Int): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                while (bounds.outWidth / (sample * 2) >= targetSize &&
+                    bounds.outHeight / (sample * 2) >= targetSize
+                ) {
+                    sample *= 2
+                }
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun decodeDirect(
+        appCtx: Context,
+        mode: Int,
+        uri: Uri?,
+        path: String?,
+        targetSize: Int
+    ): Bitmap? {
         if (path != null) {
             val f = File(path)
             if (f.canRead()) {
                 if (mode == MediaBrowserActivity.M_VIDEOS) {
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            ThumbnailUtils.createVideoThumbnail(f, Size(THUMB_SIZE, THUMB_SIZE), null)
+                            ThumbnailUtils.createVideoThumbnail(f, Size(targetSize, targetSize), null)
                                 ?.let { return it }
                         } else {
                             @Suppress("DEPRECATION")
@@ -209,8 +274,8 @@ object ThumbEngine {
                         BitmapFactory.decodeFile(path, bounds)
                         if (bounds.outWidth > 0 && bounds.outHeight > 0) {
                             var sample = 1
-                            while (bounds.outWidth / (sample * 2) >= THUMB_SIZE &&
-                                bounds.outHeight / (sample * 2) >= THUMB_SIZE
+                            while (bounds.outWidth / (sample * 2) >= targetSize &&
+                                bounds.outHeight / (sample * 2) >= targetSize
                             ) {
                                 sample *= 2
                             }
@@ -226,10 +291,9 @@ object ThumbEngine {
             }
         }
 
-        // Fallback to MediaStore loadThumbnail only if direct decode was unavailable
         if (uri != null && Build.VERSION.SDK_INT >= 29) {
             try {
-                return appCtx.contentResolver.loadThumbnail(uri, Size(THUMB_SIZE, THUMB_SIZE), null)
+                return appCtx.contentResolver.loadThumbnail(uri, Size(targetSize, targetSize), null)
             } catch (_: Throwable) {
             }
         }

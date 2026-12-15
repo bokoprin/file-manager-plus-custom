@@ -39,6 +39,7 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:gravity="center"
+            android:lines="2"
             android:maxLines="2"
             android:paddingVertical="2dp"
             android:paddingHorizontal="2dp"
