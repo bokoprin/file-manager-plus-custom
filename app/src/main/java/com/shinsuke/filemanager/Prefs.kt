@@ -31,6 +31,26 @@ object Prefs {
         get() = sp.getBoolean("sortasc", true)
         set(v) { sp.edit().putBoolean("sortasc", v).apply() }
 
+    var mediaViewMode: Int
+        get() = sp.getInt("media_view_mode", 1)
+        set(v) { sp.edit().putInt("media_view_mode", v).apply() }
+
+    var hideFileName: Boolean
+        get() = sp.getBoolean("hide_file_name", false)
+        set(v) { sp.edit().putBoolean("hide_file_name", v).apply() }
+
+    var mediaSortKey: Int
+        get() = sp.getInt("media_sort_key", 2)
+        set(v) { sp.edit().putInt("media_sort_key", v).apply() }
+
+    var mediaSortAsc: Boolean
+        get() = sp.getBoolean("media_sort_asc", false)
+        set(v) { sp.edit().putBoolean("media_sort_asc", v).apply() }
+
+    var applyAllFolders: Boolean
+        get() = sp.getBoolean("apply_all_folders", true)
+        set(v) { sp.edit().putBoolean("apply_all_folders", v).apply() }
+
     fun favorites(ctx: Context): MutableSet<String> =
         HashSet(ctx.getSharedPreferences(F, Context.MODE_PRIVATE).getStringSet("favs", emptySet()) ?: emptySet())
 

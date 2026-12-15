@@ -1,7 +1,9 @@
 package com.shinsuke.filemanager
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.ThumbnailUtils
@@ -9,17 +11,25 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.LruCache
 import android.util.Size
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ImageView
 import android.widget.ProgressBar
+import android.widget.RadioGroup
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.view.ActionMode
+import androidx.appcompat.widget.SearchView
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
@@ -46,18 +56,36 @@ class MediaBrowserActivity : AppCompatActivity() {
     private var mode = M_IMAGES
     private var showFolders = false
     private var currentBucket: MediaBucket? = null
+    private var query = ""
 
-    private val buckets = ArrayList<MediaBucket>()
-    private val rows = ArrayList<MediaRow>()
+    private val allBuckets = ArrayList<MediaBucket>()
+    private val filteredBuckets = ArrayList<MediaBucket>()
+    private val allRows = ArrayList<MediaRow>()
+    private val filteredRows = ArrayList<MediaRow>()
+
+    private val selected = LinkedHashMap<String, MediaRow>()
+    private var actionMode: ActionMode? = null
+
     private lateinit var recycler: RecyclerView
     private lateinit var loadingView: ProgressBar
+    private lateinit var emptyBox: View
     private lateinit var emptyView: TextView
+    private lateinit var btnGrantPerm: Button
+    private lateinit var tvSep2: View
+    private lateinit var tvFolder: TextView
+    private lateinit var spacer: View
+    private lateinit var btnUp: View
+
     private lateinit var folderAdapter: FolderAdapter
     private lateinit var mediaAdapter: MediaAdapter
 
     private var loading = false
     private var hasMore = true
     private var offset = 0
+
+    private val permLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { reload() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,7 +99,40 @@ class MediaBrowserActivity : AppCompatActivity() {
 
         recycler = findViewById(R.id.list)
         loadingView = findViewById(R.id.loading)
+        emptyBox = findViewById(R.id.emptyBox)
         emptyView = findViewById(R.id.empty)
+        btnGrantPerm = findViewById(R.id.btnGrantPerm)
+        tvSep2 = findViewById(R.id.tvSep2)
+        tvFolder = findViewById(R.id.tvFolder)
+        spacer = findViewById(R.id.spacer)
+        btnUp = findViewById(R.id.btnUp)
+
+        val ivCat = findViewById<ImageView>(R.id.ivCat)
+        ivCat.setImageResource(
+            when (mode) {
+                M_IMAGES -> R.drawable.ic_image
+                M_VIDEOS -> R.drawable.ic_video
+                M_AUDIO -> R.drawable.ic_audio
+                M_DOCS -> R.drawable.ic_doc
+                else -> R.drawable.ic_recent
+            }
+        )
+        findViewById<View>(R.id.btnHome).setOnClickListener { finish() }
+        ivCat.setOnClickListener {
+            if (currentBucket != null) {
+                actionMode?.finish()
+                currentBucket = null
+                reload()
+            }
+        }
+        btnUp.setOnClickListener {
+            if (currentBucket != null) {
+                actionMode?.finish()
+                currentBucket = null
+                reload()
+            }
+        }
+        btnGrantPerm.setOnClickListener { openPermissionSettings() }
 
         folderAdapter = FolderAdapter()
         mediaAdapter = MediaAdapter()
@@ -80,12 +141,59 @@ class MediaBrowserActivity : AppCompatActivity() {
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 if (isShowingFolderList() || !hasMore || loading) return
                 val lm = rv.layoutManager as? LinearLayoutManager ?: return
-                if (dy > 0 && lm.findLastVisibleItemPosition() >= mediaAdapter.itemCount - 8) {
+                if (dy > 0 && lm.findLastVisibleItemPosition() >= mediaAdapter.itemCount - 12) {
                     fetchMediaBatch()
                 }
             }
         })
+
+        ensureMediaPermission()
         reload()
+    }
+
+    private fun hasMediaPermission(): Boolean {
+        if (Media.hasAllAccess()) return true
+        val perm = if (Build.VERSION.SDK_INT >= 33) {
+            when (mode) {
+                M_IMAGES -> Manifest.permission.READ_MEDIA_IMAGES
+                M_VIDEOS -> Manifest.permission.READ_MEDIA_VIDEO
+                M_AUDIO -> Manifest.permission.READ_MEDIA_AUDIO
+                else -> Manifest.permission.READ_MEDIA_IMAGES
+            }
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun ensureMediaPermission() {
+        if (hasMediaPermission()) return
+        val perms = if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO
+            )
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        permLauncher.launch(perms)
+    }
+
+    private fun openPermissionSettings() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        ensureMediaPermission()
     }
 
     private fun supportsFolders(): Boolean = mode == M_IMAGES || mode == M_VIDEOS || mode == M_AUDIO
@@ -102,16 +210,27 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private fun updateHeader() {
         val b = currentBucket
-        supportActionBar?.title = b?.name ?: baseTitle()
-        supportActionBar?.subtitle = when {
-            b != null -> "${b.count}件 ・ ${Util.formatSize(b.totalBytes)}"
-            isShowingFolderList() && buckets.isNotEmpty() -> "${buckets.size} フォルダ"
-            else -> null
+        supportActionBar?.title = baseTitle()
+        if (b != null) {
+            tvSep2.visibility = View.VISIBLE
+            tvFolder.visibility = View.VISIBLE
+            tvFolder.text = b.name
+            spacer.visibility = View.GONE
+            btnUp.visibility = View.VISIBLE
+        } else {
+            tvSep2.visibility = View.GONE
+            tvFolder.visibility = View.GONE
+            spacer.visibility = View.VISIBLE
+            btnUp.visibility = View.GONE
         }
         invalidateOptionsMenu()
     }
 
     override fun onSupportNavigateUp(): Boolean {
+        if (actionMode != null) {
+            actionMode?.finish()
+            return true
+        }
         if (currentBucket != null) {
             currentBucket = null
             reload()
@@ -122,7 +241,9 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     override fun onBackPressed() {
-        if (currentBucket != null) {
+        if (actionMode != null) {
+            actionMode?.finish()
+        } else if (currentBucket != null) {
             currentBucket = null
             reload()
         } else {
@@ -132,6 +253,15 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.menu_media, menu)
+        val sv = menu.findItem(R.id.media_search)?.actionView as? SearchView
+        sv?.setOnQueryTextListener(object : SearchView.OnQueryTextListener {
+            override fun onQueryTextSubmit(q: String?): Boolean = true
+            override fun onQueryTextChange(q: String?): Boolean {
+                query = q ?: ""
+                applyFilter()
+                return true
+            }
+        })
         return true
     }
 
@@ -144,6 +274,10 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
+            R.id.media_view_options -> {
+                showViewOptionsDialog()
+                true
+            }
             R.id.media_toggle_view -> {
                 showFolders = !showFolders
                 currentBucket = null
@@ -158,23 +292,97 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
+    private fun gridSpanForFolders(): Int {
+        if (mode == M_AUDIO) return 1
+        return when (Prefs.mediaViewMode) {
+            0, 2 -> 1
+            4 -> 2
+            else -> 3
+        }
+    }
+
+    private fun gridSpanForFiles(): Int {
+        if (!isGridCategory()) return 1
+        return when (Prefs.mediaViewMode) {
+            0, 2 -> 1
+            1 -> 4
+            3 -> 3
+            4 -> 2
+            else -> 4
+        }
+    }
+
+    private fun isGridCategory(): Boolean = mode == M_IMAGES || mode == M_VIDEOS
+
     private fun reload() {
+        actionMode?.finish()
         updateHeader()
-        emptyView.visibility = View.GONE
+        emptyBox.visibility = View.GONE
         if (isShowingFolderList()) {
-            recycler.layoutManager = if (mode == M_IMAGES || mode == M_VIDEOS)
-                GridLayoutManager(this, 2) else LinearLayoutManager(this)
+            val span = gridSpanForFolders()
+            recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
             recycler.adapter = folderAdapter
             fetchFolders()
         } else {
-            recycler.layoutManager = if (mode == M_IMAGES || mode == M_VIDEOS)
-                GridLayoutManager(this, 3) else LinearLayoutManager(this)
+            val span = gridSpanForFiles()
+            recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
             recycler.adapter = mediaAdapter
-            rows.clear()
+            allRows.clear()
+            filteredRows.clear()
             offset = 0
             hasMore = true
             mediaAdapter.submit(emptyList())
             fetchMediaBatch()
+        }
+    }
+
+    private fun sortBuckets(list: MutableList<MediaBucket>) {
+        val asc = Prefs.mediaSortAsc
+        val cmp: Comparator<MediaBucket> = when (Prefs.mediaSortKey) {
+            0 -> compareBy { it.name.lowercase() }
+            1 -> compareBy { it.totalBytes }
+            else -> compareBy { it.latestMtime }
+        }
+        list.sortWith(if (asc) cmp else cmp.reversed())
+    }
+
+    private fun sortRows(list: MutableList<MediaRow>) {
+        val asc = Prefs.mediaSortAsc
+        val cmp: Comparator<MediaRow> = when (Prefs.mediaSortKey) {
+            0 -> compareBy { it.name.lowercase() }
+            1 -> compareBy { it.size }
+            3 -> compareBy<MediaRow> { File(it.name).extension.lowercase() }.thenBy { it.name.lowercase() }
+            else -> compareBy { it.mtime }
+        }
+        list.sortWith(if (asc) cmp else cmp.reversed())
+    }
+
+    private fun applyFilter() {
+        if (isShowingFolderList()) {
+            filteredBuckets.clear()
+            if (query.isEmpty()) filteredBuckets.addAll(allBuckets)
+            else filteredBuckets.addAll(allBuckets.filter { it.name.contains(query, true) })
+            sortBuckets(filteredBuckets)
+            folderAdapter.notifyDataSetChanged()
+            showEmpty(filteredBuckets.isEmpty())
+        } else {
+            filteredRows.clear()
+            if (query.isEmpty()) filteredRows.addAll(allRows)
+            else filteredRows.addAll(allRows.filter { it.name.contains(query, true) })
+            if (currentBucket?.isFallbackDir == true) sortRows(filteredRows)
+            mediaAdapter.submit(ArrayList(filteredRows))
+            showEmpty(filteredRows.isEmpty())
+        }
+    }
+
+    private fun showEmpty(empty: Boolean) {
+        if (empty) {
+            emptyBox.visibility = View.VISIBLE
+            val needPerm = !hasMediaPermission()
+            btnGrantPerm.visibility = if (needPerm) View.VISIBLE else View.GONE
+            emptyView.text = if (needPerm) getString(R.string.permission_required) else getString(R.string.empty_items)
+        } else {
+            emptyBox.visibility = View.GONE
         }
     }
 
@@ -184,14 +392,13 @@ class MediaBrowserActivity : AppCompatActivity() {
         loadingView.visibility = View.VISIBLE
         lifecycleScope.launch {
             val res = withContext(Dispatchers.IO) {
-                Media.queryBuckets(this@MediaBrowserActivity, baseUri(), mode)
+                Media.queryBuckets(this@MediaBrowserActivity, baseUri(), mode, Prefs.showHidden)
             }
             loading = false
             loadingView.visibility = View.GONE
-            buckets.clear()
-            buckets.addAll(res)
-            folderAdapter.notifyDataSetChanged()
-            emptyView.visibility = if (buckets.isEmpty()) View.VISIBLE else View.GONE
+            allBuckets.clear()
+            allBuckets.addAll(res)
+            applyFilter()
             updateHeader()
         }
     }
@@ -199,13 +406,13 @@ class MediaBrowserActivity : AppCompatActivity() {
     private fun fetchMediaBatch() {
         if (loading || !hasMore) return
         loading = true
-        if (rows.isEmpty()) loadingView.visibility = View.VISIBLE
+        if (allRows.isEmpty()) loadingView.visibility = View.VISIBLE
         lifecycleScope.launch {
             val b = currentBucket
             val batch = withContext(Dispatchers.IO) {
                 if (b != null && b.isFallbackDir) {
                     hasMore = false
-                    Media.queryFallbackFiles(b.bucketId, mode)
+                    Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
                 } else {
                     queryBatch(offset)
                 }
@@ -217,10 +424,9 @@ class MediaBrowserActivity : AppCompatActivity() {
                 if (batch.size < PAGE_SIZE) hasMore = false
             }
             if (batch.isNotEmpty()) {
-                rows.addAll(batch)
-                mediaAdapter.submit(ArrayList(rows))
+                allRows.addAll(batch)
             }
-            emptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
+            applyFilter()
         }
     }
 
@@ -231,11 +437,14 @@ class MediaBrowserActivity : AppCompatActivity() {
         else -> MediaStore.Files.getContentUri("external")
     }
 
-    private fun sortColumn(): String = when (mode) {
-        M_IMAGES -> MediaStore.Images.Media.DATE_ADDED
-        M_VIDEOS -> MediaStore.Video.Media.DATE_ADDED
-        M_AUDIO -> MediaStore.Audio.Media.DATE_ADDED
-        else -> MediaStore.Files.FileColumns.DATE_MODIFIED
+    private fun sortColumn(): String = when (Prefs.mediaSortKey) {
+        0 -> MediaStore.MediaColumns.DISPLAY_NAME
+        1 -> MediaStore.MediaColumns.SIZE
+        3 -> MediaStore.MediaColumns.MIME_TYPE
+        else -> when (mode) {
+            M_IMAGES, M_VIDEOS, M_AUDIO -> MediaStore.MediaColumns.DATE_MODIFIED
+            else -> MediaStore.Files.FileColumns.DATE_MODIFIED
+        }
     }
 
     private fun queryBatch(off: Int): List<MediaRow> {
@@ -251,13 +460,159 @@ class MediaBrowserActivity : AppCompatActivity() {
             sel = d.first
             args = d.second
         }
-        return Media.queryPaged(this, uri, sel, args, sortColumn(), true, PAGE_SIZE, off)
+        return Media.queryPaged(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, PAGE_SIZE, off)
+    }
+
+    private fun showViewOptionsDialog() {
+        val v = layoutInflater.inflate(R.layout.dialog_view_options, null)
+        val cbApplyAll = v.findViewById<CheckBox>(R.id.cbApplyAll)
+        val rgView = v.findViewById<RadioGroup>(R.id.rgView)
+        val cbHideName = v.findViewById<CheckBox>(R.id.cbHideName)
+        val rowSort = v.findViewById<View>(R.id.rowSort)
+        val tvSortValue = v.findViewById<TextView>(R.id.tvSortValue)
+        val cbShowHidden = v.findViewById<CheckBox>(R.id.cbShowHidden)
+
+        cbApplyAll.isChecked = Prefs.applyAllFolders
+        cbHideName.isChecked = Prefs.hideFileName
+        cbShowHidden.isChecked = Prefs.showHidden
+
+        val checkedId = when (Prefs.mediaViewMode) {
+            0 -> R.id.rbList
+            2 -> R.id.rbCompact
+            3 -> R.id.rbGrid3
+            4 -> R.id.rbGrid2
+            else -> R.id.rbGrid4
+        }
+        rgView.check(checkedId)
+
+        var tempSortKey = Prefs.mediaSortKey
+        var tempSortAsc = Prefs.mediaSortAsc
+        fun refreshSortLabel() {
+            val label = when (tempSortKey) {
+                0 -> "名前"
+                1 -> "サイズ"
+                3 -> "種類"
+                else -> "日付"
+            }
+            val arrow = if (tempSortAsc) "▲" else "▼"
+            tvSortValue.text = "$label $arrow"
+        }
+        refreshSortLabel()
+
+        rowSort.setOnClickListener {
+            val keys = arrayOf("名前", "サイズ", "日付", "種類")
+            AlertDialog.Builder(this)
+                .setTitle("並び替え")
+                .setItems(keys) { _, k ->
+                    tempSortKey = k
+                    AlertDialog.Builder(this)
+                        .setTitle("順序")
+                        .setItems(arrayOf("昇順 ▲", "降順 ▼")) { _, dir ->
+                            tempSortAsc = dir == 0
+                            refreshSortLabel()
+                        }
+                        .show()
+                }
+                .show()
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(R.string.view_options)
+            .setView(v)
+            .setPositiveButton(R.string.ok) { _, _ ->
+                Prefs.applyAllFolders = cbApplyAll.isChecked
+                Prefs.mediaViewMode = when (rgView.checkedRadioButtonId) {
+                    R.id.rbList -> 0
+                    R.id.rbCompact -> 2
+                    R.id.rbGrid3 -> 3
+                    R.id.rbGrid2 -> 4
+                    else -> 1
+                }
+                Prefs.hideFileName = cbHideName.isChecked
+                Prefs.mediaSortKey = tempSortKey
+                Prefs.mediaSortAsc = tempSortAsc
+                Prefs.showHidden = cbShowHidden.isChecked
+                reload()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun uriFor(row: MediaRow): Uri {
         if (row.id >= 0) return Media.uriFor(row.id, mode)
         val p = row.path ?: return Uri.EMPTY
         return FileProvider.getUriForFile(this, "$packageName.fileprovider", File(p))
+    }
+
+    private fun rowKey(row: MediaRow): String = "${row.id}:${row.path ?: row.name}"
+
+    private fun onClickRow(row: MediaRow) {
+        if (actionMode != null) {
+            val k = rowKey(row)
+            if (selected.containsKey(k)) selected.remove(k) else selected[k] = row
+            if (selected.isEmpty()) {
+                actionMode?.finish()
+            } else {
+                actionMode?.title = "${selected.size}件"
+                mediaAdapter.notifyDataSetChanged()
+            }
+            return
+        }
+        openRow(row)
+    }
+
+    private fun startSelection(row: MediaRow) {
+        if (actionMode == null) actionMode = startSupportActionMode(actionCb)
+        selected[rowKey(row)] = row
+        actionMode?.title = "${selected.size}件"
+        mediaAdapter.notifyDataSetChanged()
+    }
+
+    private val actionCb = object : ActionMode.Callback {
+        override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+            menu.add(0, 1, 0, R.string.select_all)
+            menu.add(0, 2, 1, R.string.share)
+            menu.add(0, 3, 2, R.string.delete)
+            return true
+        }
+
+        override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+
+        override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+            when (item.itemId) {
+                1 -> {
+                    selected.clear()
+                    filteredRows.forEach { selected[rowKey(it)] = it }
+                    actionMode?.title = "${selected.size}件"
+                    mediaAdapter.notifyDataSetChanged()
+                    return true
+                }
+                2 -> {
+                    val items = selected.values.toList()
+                    if (items.size == 1) shareRow(items.first())
+                    else if (items.size > 1) shareRows(items)
+                }
+                3 -> {
+                    val items = selected.values.toList()
+                    AlertDialog.Builder(this@MediaBrowserActivity)
+                        .setTitle(R.string.confirm_delete)
+                        .setMessage("${items.size}件を削除しますか？")
+                        .setPositiveButton(R.string.ok) { _, _ ->
+                            deleteRows(items)
+                        }
+                        .setNegativeButton(R.string.cancel, null)
+                        .show()
+                }
+            }
+            mode.finish()
+            return true
+        }
+
+        override fun onDestroyActionMode(mode: ActionMode) {
+            actionMode = null
+            selected.clear()
+            mediaAdapter.notifyDataSetChanged()
+        }
     }
 
     private fun openRow(row: MediaRow) {
@@ -281,40 +636,45 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun rowDialog(row: MediaRow) {
-        AlertDialog.Builder(this)
-            .setTitle(row.name)
-            .setItems(arrayOf(getString(R.string.open), getString(R.string.share), getString(R.string.delete))) { _, which ->
-                when (which) {
-                    0 -> openRow(row)
-                    1 -> shareRow(row)
-                    2 -> {
-                        try {
-                            val ok = if (row.id >= 0) {
-                                contentResolver.delete(uriFor(row), null, null) > 0
-                            } else {
-                                row.path?.let { File(it).delete() } ?: false
-                            }
-                            if (ok) {
-                                rows.remove(row)
-                                mediaAdapter.submit(ArrayList(rows))
-                                emptyView.visibility = if (rows.isEmpty()) View.VISIBLE else View.GONE
-                            } else {
-                                Util.toast(this, "削除失敗")
-                            }
-                        } catch (_: Throwable) {
-                            Util.toast(this, "削除失敗")
+    private fun shareRows(items: List<MediaRow>) {
+        try {
+            val uris = ArrayList<Uri>(items.map { uriFor(it) })
+            val i = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(i, null))
+        } catch (_: Throwable) {
+            Util.toast(this, "共有できません")
+        }
+    }
+
+    private fun deleteRows(items: List<MediaRow>) {
+        lifecycleScope.launch {
+            var count = 0
+            withContext(Dispatchers.IO) {
+                for (row in items) {
+                    try {
+                        val ok = if (row.id >= 0) {
+                            contentResolver.delete(uriFor(row), null, null) > 0
+                        } else {
+                            row.path?.let { File(it).delete() } ?: false
                         }
+                        if (ok) count++
+                    } catch (_: Throwable) {
                     }
                 }
             }
-            .show()
+            Util.toast(this@MediaBrowserActivity, "${count}件削除しました")
+            reload()
+        }
     }
 
     private inner class FolderAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        override fun getItemViewType(position: Int) = if (mode == M_AUDIO) 0 else 1
+        override fun getItemViewType(position: Int) = if (gridSpanForFolders() > 1) 1 else 0
 
-        override fun getItemCount() = buckets.size
+        override fun getItemCount() = filteredBuckets.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val inf = android.view.LayoutInflater.from(parent.context)
@@ -323,13 +683,11 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val b = buckets[position]
+            val b = filteredBuckets[position]
             if (holder.itemViewType == 1) {
                 val thumb = holder.itemView.findViewById<ImageView>(R.id.thumb)
                 val name = holder.itemView.findViewById<TextView>(R.id.name)
-                val sub = holder.itemView.findViewById<TextView>(R.id.sub)
-                name.text = b.name
-                sub.text = "${b.count}件 ・ ${Util.formatSize(b.totalBytes)}"
+                name.text = "${b.name} (${b.count})"
                 val key = "b:$mode:${b.bucketId}:${b.latestId}"
                 thumb.tag = key
                 val uri = if (b.latestId >= 0) Media.uriFor(b.latestId, mode) else null
@@ -340,11 +698,12 @@ class MediaBrowserActivity : AppCompatActivity() {
                 val sub = holder.itemView.findViewById<TextView>(R.id.sub)
                 holder.itemView.findViewById<View>(R.id.check).visibility = View.GONE
                 icon.setImageResource(R.drawable.ic_folder)
-                name.text = b.name
-                sub.text = "${b.count}件 ・ ${Util.formatSize(b.totalBytes)}"
+                name.text = "${b.name} (${b.count})"
+                sub.text = Util.formatSize(b.totalBytes)
             }
             holder.itemView.setOnClickListener {
                 currentBucket = b
+                query = ""
                 reload()
             }
         }
@@ -358,7 +717,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             notifyDataSetChanged()
         }
 
-        override fun getItemViewType(position: Int) = if (isGrid()) 1 else 0
+        override fun getItemViewType(position: Int) = if (gridSpanForFiles() > 1) 1 else 0
 
         override fun getItemCount() = data.size
 
@@ -373,37 +732,53 @@ class MediaBrowserActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val row = data[position]
+            val isSel = selected.containsKey(rowKey(row))
             if (holder.itemViewType == 1) {
                 val thumb = holder.itemView.findViewById<ImageView>(R.id.thumb)
                 val name = holder.itemView.findViewById<TextView>(R.id.name)
+                val check = holder.itemView.findViewById<View>(R.id.check)
+                name.visibility = if (Prefs.hideFileName) View.GONE else View.VISIBLE
                 name.text = row.name
+                check.visibility = if (isSel) View.VISIBLE else View.GONE
+                holder.itemView.setBackgroundColor(
+                    if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
+                )
                 val key = "m:$mode:${row.id}:${row.path ?: row.name}"
                 thumb.tag = key
                 val uri = if (row.id >= 0) uriFor(row) else null
                 ThumbLoader.load(this@MediaBrowserActivity, key, mode, thumb, uri, row.path)
-                holder.itemView.setOnClickListener { openRow(row) }
-                holder.itemView.setOnLongClickListener { rowDialog(row); true }
+                holder.itemView.setOnClickListener { onClickRow(row) }
+                holder.itemView.setOnLongClickListener { startSelection(row); true }
             } else {
                 val icon = holder.itemView.findViewById<ImageView>(R.id.icon)
                 val name = holder.itemView.findViewById<TextView>(R.id.name)
                 val sub = holder.itemView.findViewById<TextView>(R.id.sub)
                 val check = holder.itemView.findViewById<View>(R.id.check)
-                check.visibility = View.GONE
-                icon.setImageResource(Util.iconFor(File(row.name)))
+                check.visibility = if (isSel) View.VISIBLE else View.GONE
+                holder.itemView.setBackgroundColor(
+                    if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
+                )
+                if (isGridCategory()) {
+                    val key = "m:$mode:${row.id}:${row.path ?: row.name}"
+                    icon.tag = key
+                    val uri = if (row.id >= 0) uriFor(row) else null
+                    ThumbLoader.load(this@MediaBrowserActivity, key, mode, icon, uri, row.path)
+                } else {
+                    icon.setImageResource(Util.iconFor(File(row.name)))
+                }
                 name.text = row.name
+                sub.visibility = if (Prefs.mediaViewMode == 2) View.GONE else View.VISIBLE
                 sub.text = "${Util.formatSize(row.size)} ・ ${Util.formatTime(row.mtime)}"
-                holder.itemView.setOnClickListener { openRow(row) }
-                holder.itemView.setOnLongClickListener { rowDialog(row); true }
+                holder.itemView.setOnClickListener { onClickRow(row) }
+                holder.itemView.setOnLongClickListener { startSelection(row); true }
             }
         }
     }
-
-    private fun isGrid() = mode == M_IMAGES || mode == M_VIDEOS
 }
 
 object ThumbLoader {
     private val exec = Executors.newFixedThreadPool(4)
-    private val cache = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+    private val cache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 

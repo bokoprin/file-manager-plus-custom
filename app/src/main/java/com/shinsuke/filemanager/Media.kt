@@ -39,11 +39,10 @@ object Media {
         MediaStore.Files.FileColumns.DATA
     )
 
-    private val imgExts = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
-    private val vidExts = setOf("mp4", "mkv", "mov", "avi", "3gp", "webm", "m4v", "ts")
-    private val audExts = setOf("mp3", "wav", "m4a", "flac", "ogg", "aac", "opus", "amr")
-
     private fun normTime(raw: Long): Long = if (raw < 10_000_000_000L) raw * 1000L else raw
+
+    fun hasAllAccess(): Boolean =
+        Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
 
     /** returns longArrayOf(count, totalBytes) or null */
     fun aggregate(ctx: Context, uri: Uri, selection: String? = null, args: Array<String>? = null): LongArray? {
@@ -73,6 +72,7 @@ object Media {
         offset: Int
     ): List<MediaRow> {
         val out = ArrayList<MediaRow>()
+        var queried = false
         try {
             val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bundle = Bundle().apply {
@@ -97,6 +97,7 @@ object Media {
                 ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir LIMIT $limit OFFSET $offset")
             }
             cursor?.use { c ->
+                queried = true
                 while (c.moveToNext()) {
                     val mtime = normTime(c.getLong(3))
                     val path = c.getString(5)
@@ -106,63 +107,108 @@ object Media {
             }
         } catch (_: Throwable) {
         }
+        if ((!queried || (offset == 0 && out.isEmpty())) && offset == 0) {
+            try {
+                val dir = if (sortDesc) "DESC" else "ASC"
+                ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir")?.use { c ->
+                    var n = 0
+                    while (c.moveToNext() && n < limit) {
+                        val mtime = normTime(c.getLong(3))
+                        val path = c.getString(5)
+                        val name = c.getString(1) ?: path?.let { File(it).name } ?: ""
+                        out.add(MediaRow(c.getLong(0), name, c.getLong(2), mtime, c.getString(4), path))
+                        n++
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
         return out
     }
 
-    fun queryBuckets(ctx: Context, uri: Uri, mode: Int): List<MediaBucket> {
-        val proj = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.BUCKET_ID,
-            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
-            MediaStore.MediaColumns.SIZE,
-            MediaStore.MediaColumns.DATE_MODIFIED,
-            MediaStore.MediaColumns.DATA
-        )
-        val map = LinkedHashMap<String, BucketAcc>()
-        try {
-            val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bundle = Bundle().apply {
-                    putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(MediaStore.MediaColumns.DATE_MODIFIED))
-                    putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-                }
-                ctx.contentResolver.query(uri, proj, bundle, null)
-            } else {
-                ctx.contentResolver.query(uri, proj, null, null, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC")
-            }
-            cursor?.use { c ->
-                while (c.moveToNext()) {
-                    val id = c.getLong(0)
-                    val path = c.getString(5)
-                    val parentFile = path?.let { File(it).parentFile }
-                    val bid = c.getString(1) ?: parentFile?.absolutePath ?: "0"
-                    val bname = c.getString(2) ?: parentFile?.name ?: "内部ストレージ"
-                    val size = c.getLong(3)
-                    val mtime = normTime(c.getLong(4))
-                    val acc = map[bid]
-                    if (acc == null) {
-                        map[bid] = BucketAcc(bid, bname, 1, size, id, mtime, path)
-                    } else {
-                        acc.count++
-                        acc.totalBytes += size
-                        if (mtime > acc.latestMtime) {
-                            acc.latestMtime = mtime
-                            acc.latestId = id
-                            acc.samplePath = path
+    fun queryBuckets(ctx: Context, uri: Uri, mode: Int, showHidden: Boolean = false): List<MediaBucket> {
+        if (!showHidden) {
+            val proj = arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.BUCKET_ID,
+                MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.DATA
+            )
+            val map = LinkedHashMap<String, BucketAcc>()
+            try {
+                ctx.contentResolver.query(
+                    uri,
+                    proj,
+                    null,
+                    null,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        val path = c.getString(5)
+                        val parentFile = path?.let { File(it).parentFile }
+                        val bid = c.getString(1) ?: parentFile?.absolutePath ?: "0"
+                        val bname = c.getString(2) ?: parentFile?.name ?: "内部ストレージ"
+                        val size = c.getLong(3)
+                        val mtime = normTime(c.getLong(4))
+                        val acc = map[bid]
+                        if (acc == null) {
+                            map[bid] = BucketAcc(bid, bname, 1, size, id, mtime, path)
+                        } else {
+                            acc.count++
+                            acc.totalBytes += size
+                            if (mtime > acc.latestMtime) {
+                                acc.latestMtime = mtime
+                                acc.latestId = id
+                                acc.samplePath = path
+                            }
                         }
                     }
                 }
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
+            if (map.isNotEmpty()) {
+                return map.values.map {
+                    MediaBucket(it.id, it.name, it.count, it.totalBytes, it.latestId, it.latestMtime, it.samplePath, false)
+                }.sortedByDescending { it.latestMtime }
+            }
         }
-        if (map.isNotEmpty()) {
-            return map.values.map {
-                MediaBucket(it.id, it.name, it.count, it.totalBytes, it.latestId, it.latestMtime, it.samplePath, false)
-            }.sortedByDescending { it.latestMtime }
-        }
-        if (Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()) {
-            return scanFallbackBuckets(mode)
+        if (hasAllAccess()) {
+            return scanNativeBuckets(mode, showHidden)
         }
         return emptyList()
+    }
+
+    private fun scanNativeBuckets(mode: Int, showHidden: Boolean): List<MediaBucket> {
+        val raw = FmCore.scanMediaBuckets(Util.extRoot.absolutePath, mode, showHidden)
+        val out = ArrayList<MediaBucket>()
+        for (f in FmCore.parseEntries(raw)) {
+            if (f.size < 6) continue
+            val dirPath = FmCore.unesc(f[0])
+            val dirName = FmCore.unesc(f[1])
+            val cnt = f[2].toIntOrNull() ?: 0
+            val bytes = f[3].toLongOrNull() ?: 0L
+            val mtime = f[4].toLongOrNull() ?: 0L
+            val sample = FmCore.unesc(f[5])
+            out.add(MediaBucket(dirPath, dirName, cnt, bytes, -1L, mtime, sample, true))
+        }
+        return out
+    }
+
+    fun queryFallbackFiles(dirPath: String, mode: Int, showHidden: Boolean = false): List<MediaRow> {
+        val raw = FmCore.listMediaDir(dirPath, mode, showHidden)
+        val out = ArrayList<MediaRow>()
+        for (f in FmCore.parseEntries(raw)) {
+            if (f.size < 4) continue
+            val name = FmCore.unesc(f[0])
+            val fullPath = FmCore.unesc(f[1])
+            val size = f[2].toLongOrNull() ?: 0L
+            val mtime = f[3].toLongOrNull() ?: 0L
+            out.add(MediaRow(-1L, name, size, mtime, Util.mimeFor(File(fullPath)), fullPath))
+        }
+        return out
     }
 
     private class BucketAcc(
@@ -174,73 +220,6 @@ object Media {
         var latestMtime: Long,
         var samplePath: String?
     )
-
-    private fun extsForMode(mode: Int): Set<String> = when (mode) {
-        MediaBrowserActivity.M_IMAGES -> imgExts
-        MediaBrowserActivity.M_VIDEOS -> vidExts
-        else -> audExts
-    }
-
-    private fun scanFallbackBuckets(mode: Int): List<MediaBucket> {
-        val exts = extsForMode(mode)
-        val root = Util.extRoot
-        val candidates = ArrayList<File>()
-        val topNames = listOf("DCIM", "Pictures", "Download", "Movies", "Music", "Documents", "Screenshots")
-        topNames.forEach { n ->
-            val d = File(root, n)
-            if (d.isDirectory) candidates.add(d)
-        }
-        root.listFiles()?.forEach { f ->
-            if (f.isDirectory && !f.name.startsWith('.') && f.name != "Android" && !candidates.contains(f)) {
-                candidates.add(f)
-            }
-        }
-        val buckets = LinkedHashMap<String, BucketAcc>()
-        val visited = HashSet<String>()
-        val stack = ArrayDeque<Pair<File, Int>>()
-        candidates.forEach { stack.addLast(it to 0) }
-        while (stack.isNotEmpty()) {
-            val (dir, depth) = stack.removeFirst()
-            val abs = dir.absolutePath
-            if (!visited.add(abs) || depth > 3) continue
-            val children = dir.listFiles() ?: continue
-            for (f in children) {
-                if (f.name.startsWith('.')) continue
-                if (f.isDirectory) {
-                    if (depth < 3 && f.name != "Android") stack.addLast(f to (depth + 1))
-                } else if (f.extension.lowercase() in exts) {
-                    val acc = buckets[abs]
-                    val len = f.length()
-                    val mt = f.lastModified()
-                    if (acc == null) {
-                        buckets[abs] = BucketAcc(abs, dir.name, 1, len, -1L, mt, abs)
-                        buckets[abs]?.samplePath = f.absolutePath
-                    } else {
-                        acc.count++
-                        acc.totalBytes += len
-                        if (mt > acc.latestMtime) {
-                            acc.latestMtime = mt
-                            acc.samplePath = f.absolutePath
-                        }
-                    }
-                }
-            }
-        }
-        return buckets.values.map {
-            MediaBucket(it.id, it.name, it.count, it.totalBytes, -1L, it.latestMtime, it.samplePath, true)
-        }.sortedByDescending { it.latestMtime }
-    }
-
-    fun queryFallbackFiles(dirPath: String, mode: Int): List<MediaRow> {
-        val exts = extsForMode(mode)
-        val dir = File(dirPath)
-        val files = dir.listFiles() ?: return emptyList()
-        return files.asSequence()
-            .filter { it.isFile && !it.name.startsWith('.') && it.extension.lowercase() in exts }
-            .sortedByDescending { it.lastModified() }
-            .map { MediaRow(-1L, it.name, it.length(), it.lastModified(), Util.mimeFor(it), it.absolutePath) }
-            .toList()
-    }
 
     fun docSelection(): Pair<String, Array<String>> {
         val exts = listOf(

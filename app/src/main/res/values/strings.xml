@@ -60,4 +60,6 @@
     <string name="show_all_files">すべて表示</string>
     <string name="show_folders">フォルダ表示</string>
     <string name="select_here">ここに決定</string>
+    <string name="view_options">表示設定</string>
+    <string name="grant_access">アクセス権限を許可</string>
 </resources>
