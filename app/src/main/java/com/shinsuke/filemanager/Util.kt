@@ -44,6 +44,11 @@ object Util {
         }
     }
 
+    fun isImageFile(f: File): Boolean =
+        !f.isDirectory && f.extension.lowercase() in setOf(
+            "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif"
+        )
+
     fun iconFor(f: File): Int {
         if (f.isDirectory) return R.drawable.ic_folder
         return when (f.extension.lowercase()) {
@@ -73,7 +78,7 @@ object Util {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
-            ctx.startActivity(Intent.createChooser(i, null))
+            ctx.startActivity(i)
         } catch (t: Throwable) {
             toast(ctx, "対応アプリがありません")
         }

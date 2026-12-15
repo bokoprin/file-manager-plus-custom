@@ -147,7 +147,17 @@ class FileBrowserActivity : AppCompatActivity() {
             }
             else -> {
                 if (n.isDir) load(n.file)
-                else Util.openFile(this, n.file)
+                else if (Util.isImageFile(n.file)) {
+                    val imgs = adapter.currentList.filter { Util.isImageFile(it.file) }
+                    ViewerSession.items.clear()
+                    imgs.forEach {
+                        ViewerSession.items.add(
+                            ViewerItem(-1L, it.name, it.path, null, it.size, it.mtime, Util.mimeFor(it.file))
+                        )
+                    }
+                    ViewerSession.startIndex = imgs.indexOfFirst { it.path == n.path }.coerceAtLeast(0)
+                    startActivity(Intent(this, ImageViewerActivity::class.java))
+                } else Util.openFile(this, n.file)
             }
         }
     }

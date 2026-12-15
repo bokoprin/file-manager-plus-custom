@@ -616,6 +616,16 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private fun openRow(row: MediaRow) {
+        if (mode == M_IMAGES) {
+            ViewerSession.items.clear()
+            filteredRows.forEach {
+                val u = if (it.id >= 0) Media.uriFor(it.id, mode) else null
+                ViewerSession.items.add(ViewerItem(it.id, it.name, it.path, u, it.size, it.mtime, it.mime))
+            }
+            ViewerSession.startIndex = filteredRows.indexOfFirst { rowKey(it) == rowKey(row) }.coerceAtLeast(0)
+            startActivity(Intent(this, ImageViewerActivity::class.java))
+            return
+        }
         try {
             Util.openUri(this, uriFor(row), row.mime ?: Util.mimeFor(File(row.name)))
         } catch (_: Throwable) {

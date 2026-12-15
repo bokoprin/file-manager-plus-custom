@@ -34,6 +34,7 @@
 
         <activity android:name=".FileBrowserActivity" android:exported="false" />
         <activity android:name=".MediaBrowserActivity" android:exported="false" />
+        <activity android:name=".ImageViewerActivity" android:exported="false" />
         <activity android:name=".AppsActivity" android:exported="false" />
         <activity android:name=".StorageActivity" android:exported="false" />
         <activity android:name=".SettingsActivity" android:exported="false" />
