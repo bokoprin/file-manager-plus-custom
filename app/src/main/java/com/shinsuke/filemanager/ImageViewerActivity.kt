@@ -46,6 +46,9 @@ class ImageViewerActivity : AppCompatActivity() {
     private lateinit var pager: RecyclerView
     private lateinit var layoutMgr: LinearLayoutManager
     private lateinit var adapter: ViewerAdapter
+    private lateinit var thumbStrip: RecyclerView
+    private lateinit var thumbMgr: LinearLayoutManager
+    private lateinit var thumbAdapter: ThumbStripAdapter
     private lateinit var topBar: View
     private lateinit var bottomBar: View
     private lateinit var tvTitle: TextView
@@ -56,6 +59,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private var currentPos = 0
     private var barsVisible = true
     private var maxDim = 2048
+    private var draggingStrip = false
 
     private val exec = Executors.newFixedThreadPool(3)
     private val cache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
@@ -82,6 +86,7 @@ class ImageViewerActivity : AppCompatActivity() {
         tvCounter = findViewById(R.id.tvCounter)
         tvInfo = findViewById(R.id.tvInfo)
         pager = findViewById(R.id.pager)
+        thumbStrip = findViewById(R.id.thumbStrip)
 
         layoutMgr = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
         pager.layoutManager = layoutMgr
@@ -90,15 +95,63 @@ class ImageViewerActivity : AppCompatActivity() {
         pager.adapter = adapter
         pager.scrollToPosition(currentPos)
 
+        thumbMgr = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        thumbStrip.layoutManager = thumbMgr
+        thumbAdapter = ThumbStripAdapter()
+        thumbStrip.adapter = thumbAdapter
+        thumbStrip.post {
+            val thumbSizePx = (58f * resources.displayMetrics.density).toInt()
+            val pad = ((thumbStrip.width - thumbSizePx) / 2).coerceAtLeast(0)
+            thumbStrip.setPadding(pad, thumbStrip.paddingTop, pad, thumbStrip.paddingBottom)
+            scrollThumbToCenter(currentPos, smooth = false)
+        }
+
         pager.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_IDLE) {
                     val pos = layoutMgr.findFirstCompletelyVisibleItemPosition()
                     if (pos != RecyclerView.NO_POSITION && pos != currentPos) {
+                        val old = currentPos
                         currentPos = pos
                         updateOverlayInfo()
                         prefetchAround(pos)
+                        thumbAdapter.notifyItemChanged(old)
+                        thumbAdapter.notifyItemChanged(pos)
+                        scrollThumbToCenter(pos, smooth = true)
                     }
+                }
+            }
+        })
+
+        thumbStrip.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                draggingStrip = newState != RecyclerView.SCROLL_STATE_IDLE
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    prefetchAround(currentPos)
+                }
+            }
+
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                if (!draggingStrip) return
+                val centerX = rv.width / 2
+                var bestPos = RecyclerView.NO_POSITION
+                var bestDist = Int.MAX_VALUE
+                for (i in 0 until rv.childCount) {
+                    val child = rv.getChildAt(i)
+                    val childCenter = (child.left + child.right) / 2
+                    val dist = kotlin.math.abs(childCenter - centerX)
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        bestPos = rv.getChildAdapterPosition(child)
+                    }
+                }
+                if (bestPos != RecyclerView.NO_POSITION && bestPos != currentPos) {
+                    val old = currentPos
+                    currentPos = bestPos
+                    pager.scrollToPosition(bestPos)
+                    updateOverlayInfo()
+                    thumbAdapter.notifyItemChanged(old)
+                    thumbAdapter.notifyItemChanged(bestPos)
                 }
             }
         })
@@ -116,6 +169,29 @@ class ImageViewerActivity : AppCompatActivity() {
         super.onDestroy()
         exec.shutdownNow()
         cache.evictAll()
+    }
+
+    private fun scrollThumbToCenter(pos: Int, smooth: Boolean) {
+        if (pos !in items.indices) return
+        val thumbSizePx = (58f * resources.displayMetrics.density).toInt()
+        val offset = ((thumbStrip.width - thumbSizePx) / 2).coerceAtLeast(0)
+        if (smooth) {
+            thumbStrip.post { thumbMgr.scrollToPositionWithOffset(pos, offset) }
+        } else {
+            thumbMgr.scrollToPositionWithOffset(pos, offset)
+        }
+    }
+
+    private fun jumpTo(pos: Int) {
+        if (pos !in items.indices || pos == currentPos) return
+        val old = currentPos
+        currentPos = pos
+        pager.scrollToPosition(pos)
+        updateOverlayInfo()
+        prefetchAround(pos)
+        thumbAdapter.notifyItemChanged(old)
+        thumbAdapter.notifyItemChanged(pos)
+        scrollThumbToCenter(pos, smooth = true)
     }
 
     private fun toggleBars() {
@@ -216,7 +292,9 @@ class ImageViewerActivity : AppCompatActivity() {
                         } else {
                             if (currentPos >= items.size) currentPos = items.size - 1
                             adapter.notifyDataSetChanged()
+                            thumbAdapter.notifyDataSetChanged()
                             pager.scrollToPosition(currentPos)
+                            scrollThumbToCenter(currentPos, smooth = false)
                             updateOverlayInfo()
                         }
                     } else {
@@ -327,4 +405,28 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     private class ViewerVH(val img: ZoomImageView) : RecyclerView.ViewHolder(img)
+
+    private inner class ThumbStripAdapter : RecyclerView.Adapter<ThumbVH>() {
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ThumbVH {
+            val v = layoutInflater.inflate(R.layout.item_viewer_thumb, parent, false)
+            return ThumbVH(v)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: ThumbVH, position: Int) {
+            val item = items[position]
+            val key = "strip:${keyFor(item)}"
+            holder.thumb.tag = key
+            holder.border.visibility = if (position == currentPos) View.VISIBLE else View.GONE
+            val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
+            ThumbLoader.load(this@ImageViewerActivity, key, MediaBrowserActivity.M_IMAGES, holder.thumb, uri, item.path)
+            holder.itemView.setOnClickListener { jumpTo(position) }
+        }
+    }
+
+    private class ThumbVH(v: View) : RecyclerView.ViewHolder(v) {
+        val thumb: android.widget.ImageView = v.findViewById(R.id.thumb)
+        val border: View = v.findViewById(R.id.border)
+    }
 }

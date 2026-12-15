@@ -57,8 +57,15 @@
         android:layout_gravity="bottom"
         android:background="#99000000"
         android:orientation="vertical"
-        android:paddingHorizontal="12dp"
+        android:paddingHorizontal="8dp"
         android:paddingVertical="8dp">
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/thumbStrip"
+            android:layout_width="match_parent"
+            android:layout_height="60dp"
+            android:clipToPadding="false"
+            android:paddingVertical="4dp" />
 
         <TextView
             android:id="@+id/tvInfo"
