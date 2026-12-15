@@ -139,6 +139,22 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_search<'a>(
     ret_str(&mut env, local::search(&p, &q, limit.max(0) as usize))
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_scanMediaBuckets<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, root: JString<'a>, kind: jint, hidden: jboolean,
+) -> jstring {
+    let r = to_str(&mut env, root);
+    ret_str(&mut env, local::scan_media_buckets(&r, kind, hidden != 0))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_listMediaDir<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, dir: JString<'a>, kind: jint, hidden: jboolean,
+) -> jstring {
+    let d = to_str(&mut env, dir);
+    ret_str(&mut env, local::list_media_dir(&d, kind, hidden != 0))
+}
+
 // ---- remote ----
 
 #[no_mangle]

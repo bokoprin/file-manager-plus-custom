@@ -22,6 +22,8 @@ object FmCore {
     external fun trashEmpty(): Boolean
     external fun trashStats(): String
     external fun search(path: String, query: String, limit: Int): String
+    external fun scanMediaBuckets(root: String, kind: Int, showHidden: Boolean): String
+    external fun listMediaDir(dir: String, kind: Int, showHidden: Boolean): String
     external fun remoteList(conn: String, path: String): String
     external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
     external fun remoteUpload(conn: String, local: String, rpath: String): Boolean

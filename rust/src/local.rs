@@ -616,6 +616,163 @@ pub fn search(path: &str, query: &str, limit: usize) -> String {
     s
 }
 
+fn media_ext_matches(name: &str, kind: i32) -> bool {
+    let ext = match name.rsplit('.').next() {
+        Some(e) if e.len() < name.len() => e.to_ascii_lowercase(),
+        _ => return false,
+    };
+    match kind {
+        0 => matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif"
+        ),
+        1 => matches!(
+            ext.as_str(),
+            "mp4" | "mkv" | "mov" | "avi" | "3gp" | "webm" | "m4v" | "ts"
+        ),
+        2 => matches!(
+            ext.as_str(),
+            "mp3" | "wav" | "m4a" | "flac" | "ogg" | "aac" | "opus" | "amr"
+        ),
+        _ => false,
+    }
+}
+
+/// "dir_path\x01dir_name\x01count\x01total_bytes\x01latest_mtime\x01latest_file_path\x02..."
+pub fn scan_media_buckets(root: &str, kind: i32, show_hidden: bool) -> String {
+    let root_path = PathBuf::from(root);
+    let android_dir = root_path.join("Android");
+    let mut stack = vec![root_path];
+    // (dir_path, dir_name, count, total_bytes, latest_mtime, latest_file_path)
+    let mut buckets: Vec<(String, String, u64, u64, i64, String)> = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let mut has_nomedia = false;
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut count = 0u64;
+        let mut total_bytes = 0u64;
+        let mut latest_mtime = -1i64;
+        let mut latest_file = String::new();
+
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == ".nomedia" && !show_hidden {
+                has_nomedia = true;
+                break;
+            }
+            if name == ".fm_trash" {
+                continue;
+            }
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let p = e.path();
+            if p == android_dir {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                subdirs.push(p);
+            } else if media_ext_matches(&name, kind) {
+                let sz = meta.len();
+                let mt = meta_mtime_ms(&meta);
+                count += 1;
+                total_bytes += sz;
+                if mt > latest_mtime {
+                    latest_mtime = mt;
+                    latest_file = p.to_string_lossy().to_string();
+                }
+            }
+        }
+        if has_nomedia {
+            continue;
+        }
+        for sd in subdirs {
+            stack.push(sd);
+        }
+        if count > 0 {
+            let dir_path = dir.to_string_lossy().to_string();
+            let dir_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "内部ストレージ".to_string());
+            buckets.push((dir_path, dir_name, count, total_bytes, latest_mtime, latest_file));
+        }
+    }
+
+    buckets.sort_by(|a, b| b.4.cmp(&a.4));
+    let mut out = String::new();
+    for (dp, dn, cnt, bytes, mt, lf) in buckets {
+        out.push_str(&esc(&dp));
+        out.push_str(S1);
+        out.push_str(&esc(&dn));
+        out.push_str(S1);
+        out.push_str(&cnt.to_string());
+        out.push_str(S1);
+        out.push_str(&bytes.to_string());
+        out.push_str(S1);
+        out.push_str(&mt.to_string());
+        out.push_str(S1);
+        out.push_str(&esc(&lf));
+        out.push_str(S2);
+    }
+    out
+}
+
+/// "name\x01full_path\x01size\x01mtime\x02..."
+pub fn list_media_dir(dir: &str, kind: i32, show_hidden: bool) -> String {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return String::new(),
+    };
+    let mut files: Vec<(String, String, u64, i64)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let p = e.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            continue;
+        }
+        if media_ext_matches(&name, kind) {
+            files.push((
+                name,
+                p.to_string_lossy().to_string(),
+                meta.len(),
+                meta_mtime_ms(&meta),
+            ));
+        }
+    }
+    files.sort_by(|a, b| b.3.cmp(&a.3));
+    let mut out = String::new();
+    for (name, full, size, mt) in files {
+        out.push_str(&esc(&name));
+        out.push_str(S1);
+        out.push_str(&esc(&full));
+        out.push_str(S1);
+        out.push_str(&size.to_string());
+        out.push_str(S1);
+        out.push_str(&mt.to_string());
+        out.push_str(S2);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +888,43 @@ mod tests {
         assert!(a.join("1.txt").exists());
         assert!(b.join("2.txt").exists());
         assert!(!trash_restore("../bad"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_media_buckets_and_list_dir() {
+        let root = temp_dir("media_scan");
+        let pic = root.join("Pictures").join("X");
+        let hidden_dir = root.join(".secret");
+        let nomedia_dir = root.join("NoMedia");
+        let android_dir = root.join("Android").join("data");
+        fs::create_dir_all(&pic).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+        fs::create_dir_all(&nomedia_dir).unwrap();
+        fs::create_dir_all(&android_dir).unwrap();
+
+        fs::write(pic.join("a.jpg"), b"1234").unwrap();
+        fs::write(pic.join("b.PNG"), b"123456").unwrap();
+        fs::write(pic.join(".dot.jpg"), b"1").unwrap();
+        fs::write(hidden_dir.join("h.jpg"), b"12").unwrap();
+        fs::write(nomedia_dir.join(".nomedia"), b"").unwrap();
+        fs::write(nomedia_dir.join("nm.jpg"), b"12").unwrap();
+        fs::write(android_dir.join("sys.jpg"), b"12").unwrap();
+
+        let buckets = scan_media_buckets(&root.to_string_lossy(), 0, false);
+        assert!(buckets.contains("X\u{1}2\u{1}10\u{1}"));
+        assert!(!buckets.contains(".secret"));
+        assert!(!buckets.contains("NoMedia"));
+        assert!(!buckets.contains("Android"));
+
+        let listed = list_media_dir(&pic.to_string_lossy(), 0, false);
+        assert!(listed.contains("a.jpg"));
+        assert!(listed.contains("b.PNG"));
+        assert!(!listed.contains(".dot.jpg"));
+
+        let listed_hidden = list_media_dir(&pic.to_string_lossy(), 0, true);
+        assert!(listed_hidden.contains(".dot.jpg"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
