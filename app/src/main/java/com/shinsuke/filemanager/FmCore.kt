@@ -24,6 +24,8 @@ object FmCore {
     external fun search(path: String, query: String, limit: Int): String
     external fun scanMediaBuckets(root: String, kind: Int, showHidden: Boolean): String
     external fun listMediaDir(dir: String, kind: Int, showHidden: Boolean): String
+    external fun decodeImage(path: String, maxDim: Int): ByteArray?
+    external fun imageInfo(path: String): String
     external fun remoteList(conn: String, path: String): String
     external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
     external fun remoteUpload(conn: String, local: String, rpath: String): Boolean

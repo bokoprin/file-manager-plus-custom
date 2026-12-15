@@ -1,10 +1,11 @@
 mod enc;
+mod img;
 mod local;
 mod net;
 mod remote;
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jstring};
 use jni::JNIEnv;
 
 fn to_str<'a>(env: &mut JNIEnv<'a>, s: JString<'a>) -> String {
@@ -153,6 +154,28 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_listMediaDir<'a>(
 ) -> jstring {
     let d = to_str(&mut env, dir);
     ret_str(&mut env, local::list_media_dir(&d, kind, hidden != 0))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_decodeImage<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>, max_dim: jint,
+) -> jbyteArray {
+    let p = to_str(&mut env, path);
+    match img::decode_image(&p, max_dim.max(0) as u32) {
+        Some(buf) => env
+            .byte_array_from_slice(&buf)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_imageInfo<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>,
+) -> jstring {
+    let p = to_str(&mut env, path);
+    ret_str(&mut env, img::image_info(&p))
 }
 
 // ---- remote ----
