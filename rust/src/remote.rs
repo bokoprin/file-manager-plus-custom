@@ -12,10 +12,21 @@ pub struct Conn {
 
 fn jget(s: &str, key: &str) -> String {
     let k = format!("\"{key}\"");
-    if let Some(i) = s.find(&k) {
+    let mut search_from = 0;
+    while let Some(rel) = s[search_from..].find(&k) {
+        let i = search_from + rel;
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            matches!(
+                s[..i].chars().last(),
+                Some('{' | ',' | ' ' | '\t' | '\r' | '\n')
+            )
+        };
         let rest = &s[i + k.len()..];
-        if let Some(c) = rest.find(':') {
-            let v = rest[c + 1..].trim_start().to_string();
+        let trimmed = rest.trim_start();
+        if prev_ok && trimmed.starts_with(':') {
+            let v = trimmed[1..].trim_start();
             if v.starts_with('"') {
                 let mut out = String::new();
                 let mut it = v[1..].chars();
@@ -31,23 +42,23 @@ fn jget(s: &str, key: &str) -> String {
                         out.push(ch);
                     }
                 }
-                out
+                return out;
             } else {
                 let end = v.find(|c| c == ',' || c == '}').unwrap_or(v.len());
-                v[..end].trim().to_string()
+                return v[..end].trim().to_string();
             }
-        } else {
-            String::new()
         }
-    } else {
-        String::new()
+        search_from = i + k.len();
     }
+    String::new()
 }
 
 pub fn parse_conn(json: &str) -> Conn {
-    let port = jget(json, "port").parse().unwrap_or(21);
+    let kind = jget(json, "type");
+    let def_port = if kind == "webdav" { 80 } else { 21 };
+    let port = jget(json, "port").parse().unwrap_or(def_port);
     Conn {
-        kind: jget(json, "type"),
+        kind,
         host: jget(json, "host"),
         port,
         user: jget(json, "user"),
@@ -79,25 +90,23 @@ fn percent_encode(s: &str) -> String {
 }
 
 fn url_decode(s: &str) -> String {
-    let bytes: Vec<u8> = s
-        .split('%')
-        .enumerate()
-        .map(|(i, part)| {
-            if i == 0 {
-                part.as_bytes().to_vec()
-            } else if part.len() >= 2 {
-                if let Ok(v) = u8::from_str_radix(&part[..2], 16) {
-                    vec![v]
-                } else {
-                    part.as_bytes().to_vec()
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
                 }
-            } else {
-                part.as_bytes().to_vec()
             }
-        })
-        .flatten()
-        .collect();
-    String::from_utf8_lossy(&bytes).to_string()
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 // ---------------- FTP ----------------
@@ -214,7 +223,14 @@ fn basic_auth(user: &str, pass: &str) -> String {
 }
 
 fn webdav_url(c: &Conn, path: &str) -> String {
-    let base = c.host.trim_end_matches('/');
+    let raw = c.host.trim().trim_end_matches('/');
+    let base = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else if raw.contains(':') {
+        format!("http://{raw}")
+    } else {
+        format!("http://{raw}:{}", c.port)
+    };
     if path.is_empty() || path == "/" {
         format!("{base}/")
     } else {
@@ -239,30 +255,35 @@ fn webdav_list(c: &Conn, path: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let body = resp.into_string().map_err(|e| e.to_string())?;
     let mut out = String::new();
-    // split responses (handle both <d:response> and <response>)
-    let chunks: Vec<&str> = if body.contains("<d:response") {
-        body.split("<d:response").collect()
+    let lower = body.to_ascii_lowercase();
+    let needle = if lower.contains("<d:response") {
+        "<d:response"
     } else {
-        body.split("<response").collect()
+        "<response"
     };
+    let mut chunks = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(needle) {
+        let start = pos + rel;
+        chunks.push(&body[pos..start]);
+        pos = start + needle.len();
+    }
+    chunks.push(&body[pos..]);
     let base_clean = path.trim_matches('/').to_string();
     for chunk in chunks {
-        let href = extract_between(chunk, "<d:href>")
-            .or_else(|| extract_between(chunk, "<href>"))
-            .unwrap_or_default();
+        let href = extract_between(chunk, "href").unwrap_or_default();
         if href.is_empty() {
             continue;
         }
         let href = url_decode(&href);
-        let is_dir = chunk.contains("<d:collection") || chunk.contains("<collection");
-        let size: u64 = extract_between(chunk, "<d:getcontentlength>")
-            .or_else(|| extract_between(chunk, "<getcontentlength>"))
+        let chunk_l = chunk.to_ascii_lowercase();
+        let is_dir = chunk_l.contains("<d:collection") || chunk_l.contains("<collection");
+        let size: u64 = extract_between(chunk, "getcontentlength")
             .unwrap_or_default()
+            .trim()
             .parse()
             .unwrap_or(0);
-        let name = extract_between(chunk, "<d:displayname>")
-            .or_else(|| extract_between(chunk, "<displayname>"))
-            .unwrap_or_default();
+        let name = extract_between(chunk, "displayname").unwrap_or_default();
         // derive trailing segment from href
         let trimmed = href.trim_end_matches('/');
         let seg = trimmed.rsplit('/').next().unwrap_or("").to_string();
@@ -278,23 +299,27 @@ fn webdav_list(c: &Conn, path: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn extract_between<'a>(s: &'a str, open: &str) -> Option<String> {
-    let start = s.find(open)? + open.len();
-    let open_tag_close = start + s[start..].find('>')?;
-    let _ = open_tag_close;
-    let close = find_close_tag(s, open)?;
-    Some(s[start..close].to_string())
-}
-
-fn find_close_tag(s: &str, open: &str) -> Option<usize> {
-    // find "</tag>" where tag corresponds to open like <d:href>
-    let tag = open.trim_start_matches('<').trim_end_matches('>');
-    let close = format!("</{tag}>");
-    let simple = format!("</{}", tag.split(':').last().unwrap_or(tag));
-    if let Some(p) = s.find(&close) {
-        return Some(p);
+fn extract_between(s: &str, local_tag: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    let target = local_tag.to_ascii_lowercase();
+    let candidates = [format!("<d:{target}"), format!("<{target}")];
+    for pat in &candidates {
+        if let Some(pos) = lower.find(pat.as_str()) {
+            let after_name = pos + pat.len();
+            let next_ch = lower.as_bytes().get(after_name).copied();
+            if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                continue;
+            }
+            let open_end = after_name + lower[after_name..].find('>')? + 1;
+            let close_d = format!("</d:{target}>");
+            let close_p = format!("</{target}>");
+            let close_pos = lower[open_end..]
+                .find(&close_d)
+                .or_else(|| lower[open_end..].find(&close_p))?;
+            return Some(s[open_end..open_end + close_pos].to_string());
+        }
     }
-    s.find(&simple)
+    None
 }
 
 fn webdav_download(c: &Conn, rpath: &str, local: &str) -> Result<(), String> {
@@ -311,10 +336,10 @@ fn webdav_download(c: &Conn, rpath: &str, local: &str) -> Result<(), String> {
 
 fn webdav_upload(c: &Conn, local: &str, rpath: &str) -> Result<(), String> {
     let url = webdav_url(c, rpath);
-    let data = std::fs::read(local).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(local).map_err(|e| e.to_string())?;
     let status = ureq::put(&url)
         .set("Authorization", &basic_auth(&c.user, &c.pass))
-        .send_bytes(&data)
+        .send(file)
         .map_err(|e| e.to_string())?
         .status();
     if (200..300).contains(&status) {

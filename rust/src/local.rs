@@ -8,23 +8,29 @@ use crate::enc::{esc, unesc, S1, S2};
 static EXT_ROOT: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn ext_init(path: &str) {
-    *EXT_ROOT.lock().unwrap() = Some(path.to_string());
+    *EXT_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
 }
 
 fn ext_root() -> String {
     EXT_ROOT
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(|| "/storage/emulated/0".to_string())
+}
+
+fn meta_mtime_ms(m: &fs::Metadata) -> i64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn mtime_ms(p: &Path) -> i64 {
     fs::metadata(p)
         .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .map(|m| meta_mtime_ms(&m))
         .unwrap_or(0)
 }
 
@@ -34,25 +40,25 @@ pub fn list_dir(path: &str, show_hidden: bool) -> String {
         Ok(r) => r,
         Err(_) => return String::new(),
     };
-    let mut entries: Vec<(String, bool, u64, i64)> = Vec::new();
+    let mut entries: Vec<(String, String, bool, u64, i64)> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let is_dir = e.path().is_dir();
-        let size = if is_dir {
-            0
-        } else {
-            e.metadata().map(|m| m.len()).unwrap_or(0)
+        let meta = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
         };
-        entries.push((name, is_dir, size, mtime_ms(&e.path())));
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let mtime = meta_mtime_ms(&meta);
+        let lower = name.to_lowercase();
+        entries.push((name, lower, is_dir, size, mtime));
     }
-    entries.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-    });
+    entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
     let mut out = String::new();
-    for (name, is_dir, size, mtime) in entries {
+    for (name, _, is_dir, size, mtime) in entries {
         out.push_str(&esc(&name));
         out.push_str(S1);
         out.push_str(if is_dir { "1" } else { "0" });
@@ -77,10 +83,17 @@ fn walk_rec(p: &Path, bytes: &mut u64, count: &mut u64) {
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
             let path = e.path();
-            if path.is_dir() {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 walk_rec(&path, bytes, count);
-            } else if let Ok(m) = path.metadata() {
-                *bytes += m.len();
+            } else {
+                *bytes += meta.len();
                 *count += 1;
             }
         }
@@ -92,13 +105,27 @@ pub fn copy_move(paths_sep: &str, dst: &str, move_: bool) -> bool {
     if !dst.exists() && fs::create_dir_all(&dst).is_err() {
         return false;
     }
+    let dst_canon = dst.canonicalize().ok();
     let mut ok = true;
     for p in paths_sep.split('\u{1}') {
         if p.is_empty() {
             continue;
         }
         let src = PathBuf::from(p);
-        let target = dst.join(src.file_name().unwrap_or_default());
+        let fname = match src.file_name() {
+            Some(n) if !n.is_empty() => n,
+            _ => {
+                ok = false;
+                continue;
+            }
+        };
+        if let (Some(dc), Ok(sc)) = (&dst_canon, src.canonicalize()) {
+            if dc == &sc || dc.starts_with(&sc) {
+                ok = false;
+                continue;
+            }
+        }
+        let target = dst.join(fname);
         if !do_copy_move(&src, &target, move_) {
             ok = false;
         }
@@ -107,6 +134,9 @@ pub fn copy_move(paths_sep: &str, dst: &str, move_: bool) -> bool {
 }
 
 fn do_copy_move(src: &Path, dst: &Path, move_: bool) -> bool {
+    if src == dst {
+        return false;
+    }
     if move_ && fs::rename(src, dst).is_ok() {
         return true;
     }
@@ -114,14 +144,26 @@ fn do_copy_move(src: &Path, dst: &Path, move_: bool) -> bool {
         return false;
     }
     if move_ {
-        fs::remove_dir_all(src).is_ok() || (!src.is_dir() && fs::remove_file(src).is_ok())
+        let is_dir = fs::symlink_metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+        if is_dir {
+            fs::remove_dir_all(src).is_ok()
+        } else {
+            fs::remove_file(src).is_ok()
+        }
     } else {
         true
     }
 }
 
 fn copy_rec(src: &Path, dst: &Path) -> bool {
-    if src.is_dir() {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if meta.is_dir() {
         if fs::create_dir_all(dst).is_err() {
             return false;
         }
@@ -166,8 +208,80 @@ pub fn delete_paths(paths_sep: &str) -> bool {
 
 // ---------- zip ----------
 
-pub fn zip(paths_sep: &str, dest: &str) -> bool {
+fn zip_add_file<W: std::io::Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    src: &Path,
+    entry_name: &str,
+    opts: zip::write::SimpleFileOptions,
+) -> bool {
     use std::io::{Read, Write};
+    if zw.start_file(entry_name, opts).is_err() {
+        return false;
+    }
+    let mut f = match fs::File::open(src) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut buf = vec![0u8; 65536];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if zw.write_all(&buf[..n]).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn zip_add_dir<W: std::io::Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    dir: &Path,
+    rel_prefix: &str,
+    opts: zip::write::SimpleFileOptions,
+) -> bool {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let mut has_child = false;
+    for e in rd.flatten() {
+        has_child = true;
+        let p = e.path();
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_string();
+        let entry_name = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if meta.is_dir() {
+            if !zip_add_dir(zw, &p, &entry_name, opts) {
+                return false;
+            }
+        } else if !zip_add_file(zw, &p, &entry_name, opts) {
+            return false;
+        }
+    }
+    if !has_child && !rel_prefix.is_empty() {
+        let dir_entry = format!("{rel_prefix}/");
+        if zw.add_directory(dir_entry, opts).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn zip(paths_sep: &str, dest: &str) -> bool {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
@@ -183,52 +297,18 @@ pub fn zip(paths_sep: &str, dest: &str) -> bool {
             continue;
         }
         let path = Path::new(p);
-        if path.is_dir() {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if meta.is_dir() {
             let base = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            if let Ok(rd) = fs::read_dir(path) {
-                for e in rd.flatten().filter(|e| e.path().is_file()) {
-                    let name = format!("{}/{}", base, e.file_name().to_string_lossy());
-                    if zw.start_file(name, opts).is_err() {
-                        return false;
-                    }
-                    let mut f = match fs::File::open(e.path()) {
-                        Ok(f) => f,
-                        Err(_) => return false,
-                    };
-                    let mut buf = vec![0u8; 65536];
-                    loop {
-                        match f.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if zw.write_all(&buf[..n]).is_err() {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if let Some(name) = path.file_name() {
-            if zw
-                .start_file(name.to_string_lossy().to_string(), opts)
-                .is_err()
-            {
+            if !zip_add_dir(&mut zw, path, &base, opts) {
                 return false;
             }
-            let mut f = match fs::File::open(path) {
-                Ok(f) => f,
-                Err(_) => return false,
-            };
-            let mut buf = vec![0u8; 65536];
-            loop {
-                match f.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if zw.write_all(&buf[..n]).is_err() {
-                            return false;
-                        }
-                    }
-                }
+        } else if let Some(name) = path.file_name() {
+            if !zip_add_file(&mut zw, path, &name.to_string_lossy(), opts) {
+                return false;
             }
         }
     }
@@ -251,24 +331,25 @@ pub fn unzip(zip_path: &str, dest: &str) -> bool {
     if !dest.exists() && fs::create_dir_all(&dest).is_err() {
         return false;
     }
-    let base = dest.canonicalize().unwrap_or_else(|_| dest.clone());
     for i in 0..arch.len() {
         let mut entry = match arch.by_index(i) {
             Ok(e) => e,
             Err(_) => return false,
         };
-        let name = entry.name().to_string();
-        let out = dest.join(&name);
-        if !out.starts_with(&base) {
-            return false;
-        }
+        let rel = match entry.enclosed_name() {
+            Some(p) => p.to_path_buf(),
+            None => return false,
+        };
+        let out = dest.join(rel);
         if entry.is_dir() {
             if fs::create_dir_all(&out).is_err() {
                 return false;
             }
         } else {
             if let Some(parent) = out.parent() {
-                let _ = fs::create_dir_all(parent);
+                if fs::create_dir_all(parent).is_err() {
+                    return false;
+                }
             }
             let mut f = match fs::File::create(&out) {
                 Ok(f) => f,
@@ -315,9 +396,24 @@ fn read_meta() -> Vec<(String, String, bool)> {
 fn write_meta(v: &[(String, String, bool)]) {
     let s: String = v
         .iter()
-        .map(|(n, o, d)| format!("{}{}{}{}{}", esc(n), S1, esc(o), S1, if *d { 1 } else { 0 }).replace("\n","") + S2)
+        .map(|(n, o, d)| {
+            format!(
+                "{}{}{}{}{}",
+                esc(n),
+                S1,
+                esc(o),
+                S1,
+                if *d { 1 } else { 0 }
+            )
+            .replace('\n', "")
+                + S2
+        })
         .collect();
-    let _ = fs::write(meta_path(), s);
+    let mp = meta_path();
+    let tmp = trash_dir().join(".meta.txt.tmp");
+    if fs::write(&tmp, s).is_ok() {
+        let _ = fs::rename(&tmp, &mp);
+    }
 }
 
 fn unique_name(td: &Path, name: &str) -> String {
@@ -346,9 +442,11 @@ pub fn trash_move(paths_sep: &str) -> bool {
             Some(n) => n.to_string_lossy().to_string(),
             None => continue,
         };
-        let target = td.join(unique_name(&td, &name));
-        if fs::rename(&src, &target).is_ok() {
-            meta.push((name, src.to_string_lossy().to_string(), src.is_dir()));
+        let is_dir = fs::symlink_metadata(&src).map(|m| m.is_dir()).unwrap_or(false);
+        let uniq = unique_name(&td, &name);
+        let target = td.join(&uniq);
+        if fs::rename(&src, &target).is_ok() || do_copy_move(&src, &target, true) {
+            meta.push((uniq, src.to_string_lossy().to_string(), is_dir));
         } else {
             ok = false;
         }
@@ -394,6 +492,9 @@ pub fn trash_list() -> String {
 }
 
 pub fn trash_restore(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return false;
+    }
     let mut meta = read_meta();
     let idx = match meta.iter().position(|(n, _, _)| n == name) {
         Some(i) => i,
@@ -463,7 +564,7 @@ pub fn trash_stats() -> String {
 
 pub fn search(path: &str, query: &str, limit: usize) -> String {
     let q = query.to_lowercase();
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String, bool, u64, i64, PathBuf)> = Vec::new();
     let mut stack = vec![PathBuf::from(path)];
     let base = PathBuf::from(path);
     while let Some(dir) = stack.pop() {
@@ -474,12 +575,25 @@ pub fn search(path: &str, query: &str, limit: usize) -> String {
             for e in rd.flatten() {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = p.is_dir();
+                if name == ".fm_trash" {
+                    continue;
+                }
+                let meta = match fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let is_dir = meta.is_dir();
                 if is_dir {
                     stack.push(p.clone());
                 }
                 if p != base && name.to_lowercase().contains(&q) {
-                    out.push((name, is_dir, p));
+                    let lower = name.to_lowercase();
+                    let size = if is_dir { 0 } else { meta.len() };
+                    let mtime = meta_mtime_ms(&meta);
+                    out.push((name, lower, is_dir, size, mtime, p));
                 }
                 if out.len() >= limit {
                     break;
@@ -487,24 +601,136 @@ pub fn search(path: &str, query: &str, limit: usize) -> String {
             }
         }
     }
-    out.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-    });
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
     let mut s = String::new();
-    for (name, is_dir, p) in out {
-        let size = if is_dir {
-            0
-        } else {
-            fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
-        };
+    for (name, _, _, size, mtime, p) in out {
         s.push_str(&esc(&name));
         s.push_str(S1);
-        s.push_str(&p.to_string_lossy());
+        s.push_str(&esc(&p.to_string_lossy()));
         s.push_str(S1);
         s.push_str(&size.to_string());
         s.push_str(S1);
-        s.push_str(&mtime_ms(&p).to_string());
+        s.push_str(&mtime.to_string());
         s.push_str(S2);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fmcore_test_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn enc_roundtrip_ascii_utf8_and_percent() {
+        let orig = "100%写真\u{1}テスト\u{2}\n\r.png";
+        let e = esc(orig);
+        assert!(!e.contains(S1));
+        assert!(!e.contains(S2));
+        assert_eq!(unesc(&e), orig);
+        assert_eq!(unesc("bad%ZZlit"), "bad%ZZlit");
+    }
+
+    #[test]
+    fn list_dir_dirs_first_and_hidden() {
+        let root = temp_dir("listdir");
+        fs::create_dir_all(root.join("b_dir")).unwrap();
+        fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        fs::write(root.join("a_file.txt"), b"hello").unwrap();
+        fs::write(root.join(".dotfile"), b"x").unwrap();
+
+        let visible = list_dir(&root.to_string_lossy(), false);
+        assert!(visible.contains("b_dir\u{1}1\u{1}"));
+        assert!(visible.contains("a_file.txt\u{1}0\u{1}5\u{1}"));
+        assert!(!visible.contains(".hidden_dir"));
+        assert!(!visible.contains(".dotfile"));
+        assert!(visible.find("b_dir").unwrap() < visible.find("a_file.txt").unwrap());
+
+        let all = list_dir(&root.to_string_lossy(), true);
+        assert!(all.contains(".hidden_dir"));
+        assert!(all.contains(".dotfile"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn zip_recursive_and_unzip_zipslip_guard() {
+        let root = temp_dir("zip");
+        let src = root.join("src");
+        let sub = src.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(src.join("top.txt"), b"top").unwrap();
+        fs::write(sub.join("nested.txt"), b"nested").unwrap();
+
+        let zip_file = root.join("out.zip");
+        assert!(zip(&src.to_string_lossy(), &zip_file.to_string_lossy()));
+
+        let out = root.join("extracted");
+        assert!(unzip(&zip_file.to_string_lossy(), &out.to_string_lossy()));
+        assert_eq!(fs::read(out.join("src/top.txt")).unwrap(), b"top");
+        assert_eq!(fs::read(out.join("src/sub/nested.txt")).unwrap(), b"nested");
+
+        // Zip-Slip archive should be rejected
+        let evil_zip = root.join("evil.zip");
+        {
+            let f = fs::File::create(&evil_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let safe_out = root.join("safe");
+        assert!(!unzip(&evil_zip.to_string_lossy(), &safe_out.to_string_lossy()));
+        assert!(!root.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_move_prevents_self_recursion() {
+        let root = temp_dir("copymove");
+        let src = root.join("folder");
+        let child = src.join("child");
+        fs::create_dir_all(&child).unwrap();
+        assert!(!copy_move(&src.to_string_lossy(), &child.to_string_lossy(), false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_move_and_restore_duplicate_dir() {
+        let root = temp_dir("trash");
+        ext_init(&root.to_string_lossy());
+        let a = root.join("dir1").join("dup");
+        let b = root.join("dir2").join("dup");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("1.txt"), b"one").unwrap();
+        fs::write(b.join("2.txt"), b"two").unwrap();
+
+        assert!(trash_move(&a.to_string_lossy()));
+        assert!(trash_move(&b.to_string_lossy()));
+        assert!(!a.exists());
+        assert!(!b.exists());
+
+        let tl = trash_list();
+        assert!(tl.contains("dup\u{1}"));
+        assert!(tl.contains("dup(1)\u{1}"));
+
+        assert!(trash_restore("dup(1)"));
+        assert!(trash_restore("dup"));
+        assert!(a.join("1.txt").exists());
+        assert!(b.join("2.txt").exists());
+        assert!(!trash_restore("../bad"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

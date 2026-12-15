@@ -1,4 +1,4 @@
-use std::thread::sleep;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
@@ -15,31 +15,43 @@ pub fn discover(timeout_ms: u64) -> String {
         Ok(d) => d,
         Err(_) => return String::new(),
     };
-    let mut out = String::new();
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut receivers = Vec::new();
     for (svc, kind) in types {
-        let mut browser = match daemon.browse(&svc) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        loop {
-            if Instant::now() > deadline {
-                break;
-            }
-            match browser.try_recv() {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
+        if let Ok(rx) = daemon.browse(svc) {
+            receivers.push((kind, rx));
+        }
+    }
+    if receivers.is_empty() {
+        let _ = daemon.shutdown();
+        return String::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = String::new();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(200, 30_000));
+    while Instant::now() < deadline {
+        for (kind, rx) in &receivers {
+            while let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
+                if let ServiceEvent::ServiceResolved(info) = ev {
                     let host = info.get_hostname().trim_end_matches('.').to_string();
-                    out.push_str(&kind);
-                    out.push_str(S1);
-                    out.push_str(&esc(&host));
-                    out.push_str(S1);
-                    out.push_str(&info.get_port().to_string());
-                    out.push_str(S2);
+                    let port = info.get_port();
+                    if !host.is_empty() && seen.insert(((*kind).to_string(), host.clone(), port)) {
+                        out.push_str(kind);
+                        out.push_str(S1);
+                        out.push_str(&esc(&host));
+                        out.push_str(S1);
+                        out.push_str(&port.to_string());
+                        out.push_str(S2);
+                    }
                 }
-                Ok(_) => sleep(Duration::from_millis(50)),
-                Err(_) => break,
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
             }
         }
     }
+    let _ = daemon.shutdown();
     out
 }

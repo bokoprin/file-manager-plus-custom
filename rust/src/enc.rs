@@ -2,7 +2,8 @@ pub const S1: &str = "\u{1}";
 pub const S2: &str = "\u{2}";
 
 pub fn esc(s: &str) -> String {
-    s.replace(S1, "%01")
+    s.replace('%', "%25")
+        .replace(S1, "%01")
         .replace(S2, "%02")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
@@ -17,10 +18,9 @@ pub fn unesc(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("00");
-            if let Ok(v) = u32::from_str_radix(hex, 16) {
-                if let Some(c) = char::from_u32(v) {
-                    out.extend(c.to_string().into_bytes());
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
                     i += 3;
                     continue;
                 }

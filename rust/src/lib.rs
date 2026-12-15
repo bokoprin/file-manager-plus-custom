@@ -136,7 +136,7 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_search<'a>(
 ) -> jstring {
     let p = to_str(&mut env, path);
     let q = to_str(&mut env, query);
-    ret_str(&mut env, local::search(&p, &q, limit as usize))
+    ret_str(&mut env, local::search(&p, &q, limit.max(0) as usize))
 }
 
 // ---- remote ----
@@ -194,5 +194,5 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_remoteDelete<'a>(
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_discover<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, timeout: jint,
 ) -> jstring {
-    ret_str(&mut env, net::discover(timeout as u64))
+    ret_str(&mut env, net::discover(timeout.max(0) as u64))
 }
