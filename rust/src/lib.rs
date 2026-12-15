@@ -1,0 +1,198 @@
+mod enc;
+mod local;
+mod net;
+mod remote;
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jint, jstring};
+use jni::JNIEnv;
+
+fn to_str<'a>(env: &mut JNIEnv<'a>, s: JString<'a>) -> String {
+    env.get_string(&s).map(|j| j.into()).unwrap_or_default()
+}
+
+fn ret_str(env: &mut JNIEnv, s: String) -> jstring {
+    env.new_string(s).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+// ---- local ----
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_mkdir<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, p: JString<'a>,
+) -> jboolean {
+    let s = to_str(&mut env, p);
+    local::mkdir(&s) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_extInit<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>,
+) {
+    let p = to_str(&mut env, path);
+    local::ext_init(&p);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_listDir<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>, hidden: jboolean,
+) -> jstring {
+    let p = to_str(&mut env, path);
+    ret_str(&mut env, local::list_dir(&p, hidden != 0))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_walkStat<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>,
+) -> jstring {
+    let p = to_str(&mut env, path);
+    ret_str(&mut env, local::walk_stat(&p))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_copyMove<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, paths: JString<'a>, dst: JString<'a>, mv: jboolean,
+) -> jboolean {
+    let p = to_str(&mut env, paths);
+    let d = to_str(&mut env, dst);
+    local::copy_move(&p, &d, mv != 0) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_rename<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, a: JString<'a>, b: JString<'a>,
+) -> jboolean {
+    let x = to_str(&mut env, a);
+    let y = to_str(&mut env, b);
+    local::rename(&x, &y) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_deletePaths<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, paths: JString<'a>,
+) -> jboolean {
+    let p = to_str(&mut env, paths);
+    local::delete_paths(&p) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_zip<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, paths: JString<'a>, dest: JString<'a>,
+) -> jboolean {
+    let p = to_str(&mut env, paths);
+    let d = to_str(&mut env, dest);
+    local::zip(&p, &d) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_unzip<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, z: JString<'a>, dest: JString<'a>,
+) -> jboolean {
+    let p = to_str(&mut env, z);
+    let d = to_str(&mut env, dest);
+    local::unzip(&p, &d) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_trashMove<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, paths: JString<'a>,
+) -> jboolean {
+    let p = to_str(&mut env, paths);
+    local::trash_move(&p) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_trashList<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>,
+) -> jstring {
+    ret_str(&mut env, local::trash_list())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_trashRestore<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, name: JString<'a>,
+) -> jboolean {
+    let n = to_str(&mut env, name);
+    local::trash_restore(&n) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_trashEmpty<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>,
+) -> jboolean {
+    local::trash_empty() as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_trashStats<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>,
+) -> jstring {
+    ret_str(&mut env, local::trash_stats())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_search<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>, query: JString<'a>, limit: jint,
+) -> jstring {
+    let p = to_str(&mut env, path);
+    let q = to_str(&mut env, query);
+    ret_str(&mut env, local::search(&p, &q, limit as usize))
+}
+
+// ---- remote ----
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_remoteList<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, conn: JString<'a>, path: JString<'a>,
+) -> jstring {
+    let c = to_str(&mut env, conn);
+    let p = to_str(&mut env, path);
+    ret_str(&mut env, remote::list(&c, &p))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_remoteDownload<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, conn: JString<'a>, rpath: JString<'a>, local: JString<'a>,
+) -> jboolean {
+    let c = to_str(&mut env, conn);
+    let r = to_str(&mut env, rpath);
+    let l = to_str(&mut env, local);
+    remote::download(&c, &r, &l) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_remoteUpload<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, conn: JString<'a>, local: JString<'a>, rpath: JString<'a>,
+) -> jboolean {
+    let c = to_str(&mut env, conn);
+    let l = to_str(&mut env, local);
+    let r = to_str(&mut env, rpath);
+    remote::upload(&c, &l, &r) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_remoteMkdir<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, conn: JString<'a>, path: JString<'a>,
+) -> jboolean {
+    let c = to_str(&mut env, conn);
+    let p = to_str(&mut env, path);
+    remote::mkdir(&c, &p) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_remoteDelete<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, conn: JString<'a>, path: JString<'a>, isdir: jboolean,
+) -> jboolean {
+    let c = to_str(&mut env, conn);
+    let p = to_str(&mut env, path);
+    remote::delete(&c, &p, isdir != 0) as jboolean
+}
+
+// ---- network ----
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_discover<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, timeout: jint,
+) -> jstring {
+    ret_str(&mut env, net::discover(timeout as u64))
+}

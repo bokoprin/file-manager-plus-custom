@@ -1,0 +1,57 @@
+package com.shinsuke.filemanager
+
+import java.io.File
+
+object FmCore {
+    init {
+        System.loadLibrary("fmcore")
+    }
+
+    external fun extInit(path: String)
+    external fun listDir(path: String, showHidden: Boolean): String
+    external fun walkStat(path: String): String
+    external fun copyMove(paths: String, dst: String, move: Boolean): Boolean
+    external fun rename(a: String, b: String): Boolean
+    external fun mkdir(p: String): Boolean
+    external fun deletePaths(paths: String): Boolean
+    external fun zip(paths: String, dest: String): Boolean
+    external fun unzip(zip: String, dest: String): Boolean
+    external fun trashMove(paths: String): Boolean
+    external fun trashList(): String
+    external fun trashRestore(name: String): Boolean
+    external fun trashEmpty(): Boolean
+    external fun trashStats(): String
+    external fun search(path: String, query: String, limit: Int): String
+    external fun remoteList(conn: String, path: String): String
+    external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
+    external fun remoteUpload(conn: String, local: String, rpath: String): Boolean
+    external fun remoteMkdir(conn: String, path: String): Boolean
+    external fun remoteDelete(conn: String, path: String, isDir: Boolean): Boolean
+    external fun discover(timeoutMs: Int): String
+
+    fun join(paths: List<File>): String = paths.joinToString("\u0001") { it.absolutePath }
+
+    fun parseEntries(s: String): List<Array<String>> =
+        s.split('\u0002').filter { it.isNotEmpty() }
+            .map { it.split('\u0001').toTypedArray() }
+
+    fun unesc(s: String): String {
+        if (!s.contains('%')) return s
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '%' && i + 2 < s.length) {
+                val code = s.substring(i + 1, i + 3).toIntOrNull(16)
+                if (code != null) {
+                    sb.append(code.toChar())
+                    i += 3
+                    continue
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
+}

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/browser_search"
+        android:title="@string/search"
+        android:icon="@android:drawable/ic_menu_search"
+        app:actionViewClass="androidx.appcompat.widget.SearchView"
+        app:showAsAction="always|collapseActionView" />
+    <item
+        android:id="@+id/browser_sort"
+        android:title="@string/sort"
+        android:icon="@drawable/ic_sort"
+        app:showAsAction="always" />
+    <item android:id="@+id/browser_newfolder" android:title="@string/new_folder" />
+    <item android:id="@+id/browser_hidden" android:title="@string/hidden_files" />
+    <item android:id="@+id/browser_selectall" android:title="@string/select_all" />
+    <item android:id="@+id/browser_emptytrash" android:title="@string/empty_trash" />
+</menu>

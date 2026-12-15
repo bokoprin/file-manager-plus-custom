@@ -1,0 +1,21 @@
+[package]
+name = "fmcore"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jni = "0.21"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+suppaftp = { version = "6", default-features = false }
+ureq = { version = "2", default-features = false }
+mdns-sd = "0.13"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="window_bg">#FAFAFA</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="card_stroke">#E3E3E3</color>
+    <color name="text_main">#212121</color>
+    <color name="text_sub">#757575</color>
+    <color name="toolbar_bg">#FFFFFF</color>
+    <color name="toolbar_text">#212121</color>
+    <color name="accent">#1E88E5</color>
+    <color name="drawer_bg">#FFFFFF</color>
+    <color name="divider">#EEEEEE</color>
+    <color name="select_bg">#331E88E5</color>
+    <color name="ic_launcher_bg">#263238</color>
+</resources>
