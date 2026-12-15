@@ -68,6 +68,11 @@ class AppsActivity : AppCompatActivity() {
         rec.layoutManager = LinearLayoutManager(this)
         adapter = AppAdapter()
         rec.adapter = adapter
+        findViewById<FastScrollerView>(R.id.fastScroller).attach(rec) { pos ->
+            val r = filteredRows.getOrNull(pos) ?: return@attach ""
+            val head = r.label.take(1).uppercase()
+            "$head\n${pos + 1} / ${filteredRows.size}"
+        }
         loadApps()
     }
 

@@ -137,6 +137,23 @@ class MediaBrowserActivity : AppCompatActivity() {
         folderAdapter = FolderAdapter()
         mediaAdapter = MediaAdapter()
 
+        findViewById<FastScrollerView>(R.id.fastScroller).attach(recycler) { pos ->
+            if (isShowingFolderList()) {
+                val b = filteredBuckets.getOrNull(pos) ?: return@attach ""
+                val ym = Util.formatYearMonth(b.latestMtime)
+                val head = if (ym.isNotEmpty()) "$ym (${b.name})" else b.name
+                "$head\n${pos + 1} / ${filteredBuckets.size}"
+            } else {
+                val r = filteredRows.getOrNull(pos) ?: return@attach ""
+                val top = when (Prefs.mediaSortKey) {
+                    0 -> r.name.take(1).uppercase()
+                    1 -> Util.formatSize(r.size)
+                    else -> Util.formatYearMonth(r.mtime)
+                }
+                if (top.isNotEmpty()) "$top\n${pos + 1} / ${filteredRows.size}" else "${pos + 1} / ${filteredRows.size}"
+            }
+        }
+
         recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 if (isShowingFolderList() || !hasMore || loading) return
@@ -410,19 +427,15 @@ class MediaBrowserActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val b = currentBucket
             val batch = withContext(Dispatchers.IO) {
+                hasMore = false
                 if (b != null && b.isFallbackDir) {
-                    hasMore = false
                     Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
                 } else {
-                    queryBatch(offset)
+                    queryAllRows()
                 }
             }
             loading = false
             loadingView.visibility = View.GONE
-            if (b == null || !b.isFallbackDir) {
-                offset += batch.size
-                if (batch.size < PAGE_SIZE) hasMore = false
-            }
             if (batch.isNotEmpty()) {
                 allRows.addAll(batch)
             }
@@ -447,7 +460,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun queryBatch(off: Int): List<MediaRow> {
+    private fun queryAllRows(): List<MediaRow> {
         val uri = baseUri()
         var sel: String? = null
         var args: Array<String>? = null
@@ -460,7 +473,8 @@ class MediaBrowserActivity : AppCompatActivity() {
             sel = d.first
             args = d.second
         }
-        return Media.queryPaged(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, PAGE_SIZE, off)
+        val limit = if (mode == M_RECENT) 2000 else 0
+        return Media.queryAll(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, limit)
     }
 
     private fun showViewOptionsDialog() {

@@ -30,8 +30,14 @@ object Util {
     private val timeFmt: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
 
+    private val ymFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy/MM", Locale.US)
+
     fun formatTime(m: Long): String =
         timeFmt.format(Instant.ofEpochMilli(m).atZone(ZoneId.systemDefault()))
+
+    fun formatYearMonth(m: Long): String =
+        if (m > 0L) ymFmt.format(Instant.ofEpochMilli(m).atZone(ZoneId.systemDefault())) else ""
 
     fun mimeFor(f: File): String {
         val ext = f.extension.lowercase()

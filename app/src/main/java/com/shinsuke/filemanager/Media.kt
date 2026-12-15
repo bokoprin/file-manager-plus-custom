@@ -61,6 +61,32 @@ object Media {
         }
     }
 
+    fun queryAll(
+        ctx: Context,
+        uri: Uri,
+        selection: String?,
+        args: Array<String>?,
+        sortCol: String,
+        sortDesc: Boolean,
+        maxLimit: Int = 0
+    ): List<MediaRow> {
+        val out = ArrayList<MediaRow>()
+        try {
+            val dir = if (sortDesc) "DESC" else "ASC"
+            ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir")?.use { c ->
+                while (c.moveToNext()) {
+                    val mtime = normTime(c.getLong(3))
+                    val path = c.getString(5)
+                    val name = c.getString(1) ?: path?.let { File(it).name } ?: ""
+                    out.add(MediaRow(c.getLong(0), name, c.getLong(2), mtime, c.getString(4), path))
+                    if (maxLimit > 0 && out.size >= maxLimit) break
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
     fun queryPaged(
         ctx: Context,
         uri: Uri,

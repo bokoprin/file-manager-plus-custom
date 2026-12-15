@@ -77,6 +77,16 @@ class FileBrowserActivity : AppCompatActivity() {
         rec.layoutManager = LinearLayoutManager(this)
         adapter = FileAdapter()
         rec.adapter = adapter
+        findViewById<FastScrollerView>(R.id.fastScroller).attach(rec) { pos ->
+            val list = adapter.currentList
+            val n = list.getOrNull(pos) ?: return@attach ""
+            val top = when (Prefs.sortKey) {
+                SortKey.MTIME -> Util.formatYearMonth(n.mtime)
+                SortKey.SIZE -> if (n.isDir) "フォルダ" else Util.formatSize(n.size)
+                else -> n.name.take(1).uppercase()
+            }
+            if (top.isNotEmpty()) "$top\n${pos + 1} / ${list.size}" else "${pos + 1} / ${list.size}"
+        }
         if (mode == MODE_PICK) {
             val btn = findViewById<View>(R.id.btnPickHere)
             btn.visibility = View.VISIBLE

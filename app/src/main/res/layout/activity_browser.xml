@@ -23,6 +23,11 @@
             android:layout_height="match_parent"
             android:clipToPadding="false" />
 
+        <com.shinsuke.filemanager.FastScrollerView
+            android:id="@+id/fastScroller"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
         <TextView
             android:id="@+id/empty"
             android:layout_width="wrap_content"

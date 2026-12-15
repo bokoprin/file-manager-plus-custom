@@ -102,6 +102,11 @@
             android:clipToPadding="false"
             android:padding="2dp" />
 
+        <com.shinsuke.filemanager.FastScrollerView
+            android:id="@+id/fastScroller"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
         <ProgressBar
             android:id="@+id/loading"
             android:layout_width="wrap_content"
