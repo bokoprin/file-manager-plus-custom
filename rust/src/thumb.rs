@@ -44,8 +44,10 @@ pub fn fnv1a64(s: &str) -> u64 {
 pub fn thumb_init(cache_dir: &str) {
     let dir = PathBuf::from(cache_dir);
     let _ = fs::create_dir_all(&dir);
-    let pack_path = dir.join("thumb_pack.bin");
-    let idx_path = dir.join("thumb_idx.bin");
+    let _ = fs::remove_file(dir.join("thumb_pack.bin"));
+    let _ = fs::remove_file(dir.join("thumb_idx.bin"));
+    let pack_path = dir.join("thumb_pack_v2.bin");
+    let idx_path = dir.join("thumb_idx_v2.bin");
 
     let pack_writer = match OpenOptions::new().create(true).append(true).open(&pack_path) {
         Ok(f) => f,
@@ -269,13 +271,13 @@ fn encode_thumb_jpeg(path: &str, max_dim: u32) -> Option<Vec<u8>> {
     let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let img = reader.decode().ok()?;
     let resized = if max_dim > 0 && (img.width() > max_dim || img.height() > max_dim) {
-        img.resize(max_dim, max_dim, image::imageops::FilterType::Nearest)
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
     } else {
         img
     };
-    let mut out = Vec::with_capacity(4096);
+    let mut out = Vec::with_capacity(8192);
     let mut cur = std::io::Cursor::new(&mut out);
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 75);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 82);
     enc.encode_image(&resized.to_rgb8()).ok()?;
     Some(out)
 }
