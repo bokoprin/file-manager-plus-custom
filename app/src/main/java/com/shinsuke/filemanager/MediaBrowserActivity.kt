@@ -361,7 +361,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             val to = (last + 16).coerceAtMost(filteredRows.size - 1)
             for (i in from..to) {
                 val r = filteredRows[i]
-                val key = "m:$mode:${r.id}:${r.path ?: r.name}"
+                val key = ThumbEngine.mediaKey(mode, r.id, r.path, r.name)
                 val uri = if (r.id >= 0) Media.uriFor(r.id, mode) else null
                 out.add(ThumbPrefetchItem(key, mode, uri, r.path))
             }
@@ -804,7 +804,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 holder.itemView.setBackgroundColor(
                     if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
                 )
-                val key = "m:$mode:${row.id}:${row.path ?: row.name}"
+                val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
                 thumb.tag = key
                 val uri = if (row.id >= 0) uriFor(row) else null
                 ThumbEngine.load(this@MediaBrowserActivity, key, mode, thumb, uri, row.path)
@@ -820,7 +820,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                     if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
                 )
                 if (isGridCategory()) {
-                    val key = "m:$mode:${row.id}:${row.path ?: row.name}"
+                    val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
                     icon.tag = key
                     val uri = if (row.id >= 0) uriFor(row) else null
                     ThumbEngine.load(this@MediaBrowserActivity, key, mode, icon, uri, row.path)

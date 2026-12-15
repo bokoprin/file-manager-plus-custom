@@ -55,15 +55,23 @@ object ThumbEngine {
         ThreadPoolExecutor(n, n, 30L, TimeUnit.SECONDS, lifoQueue)
     }
 
-    private val diskWriter = Executors.newSingleThreadExecutor()
-    private val prefetchExec = Executors.newFixedThreadPool(2)
+    private val prefetchQueue = LinkedBlockingDeque<Runnable>()
+    private val prefetchExec = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, prefetchQueue)
 
     @Volatile
     private var fastScrolling = false
     private val generation = AtomicInteger(0)
+    private val prefetchGen = AtomicInteger(0)
+
+    fun mediaKey(mode: Int, id: Long, path: String?, name: String): String =
+        "m:$mode:$id:${path ?: name}"
+
+    fun getCached(key: String): Bitmap? = l1Cache.get(key)
 
     @Volatile
     private var diskDir: File? = null
+
+    private val diskWriter = Executors.newSingleThreadExecutor()
 
     private fun ensureDiskDir(ctx: Context): File {
         diskDir?.let { return it }
@@ -115,14 +123,19 @@ object ThumbEngine {
         }
     }
 
-    fun prefetch(ctx: Context, items: List<ThumbPrefetchItem>) {
+    fun prefetch(ctx: Context, items: List<ThumbPrefetchItem>, replaceQueue: Boolean = false) {
         if (fastScrolling || items.isEmpty()) return
+        if (replaceQueue) {
+            prefetchGen.incrementAndGet()
+            prefetchQueue.clear()
+        }
         val gen = generation.get()
+        val pGen = prefetchGen.get()
         val appCtx = ctx.applicationContext
         for (it in items) {
             if (l1Cache.get(it.key) != null) continue
             prefetchExec.execute {
-                if (fastScrolling || gen != generation.get()) return@execute
+                if (fastScrolling || gen != generation.get() || pGen != prefetchGen.get()) return@execute
                 decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path)
             }
         }
