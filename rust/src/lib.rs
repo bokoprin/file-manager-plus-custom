@@ -3,8 +3,9 @@ mod img;
 mod local;
 mod net;
 mod remote;
+mod thumb;
 
-use jni::objects::{JClass, JString};
+use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jstring};
 use jni::JNIEnv;
 
@@ -176,6 +177,69 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_imageInfo<'a>(
 ) -> jstring {
     let p = to_str(&mut env, path);
     ret_str(&mut env, img::image_info(&p))
+}
+
+// ---- thumb pack ----
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbInit<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, cache_dir: JString<'a>,
+) {
+    let d = to_str(&mut env, cache_dir);
+    thumb::thumb_init(&d);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbGet<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, key: JString<'a>,
+) -> jbyteArray {
+    let k = to_str(&mut env, key);
+    match thumb::thumb_get(&k) {
+        Some(buf) => env
+            .byte_array_from_slice(&buf)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbPut<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, key: JString<'a>, data: JByteArray<'a>,
+) {
+    let k = to_str(&mut env, key);
+    if let Ok(bytes) = env.convert_byte_array(&data) {
+        thumb::thumb_put(&k, &bytes);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_extractExifThumb<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, path: JString<'a>,
+) -> jbyteArray {
+    let p = to_str(&mut env, path);
+    match thumb::extract_exif_thumb(&p) {
+        Some(buf) => env
+            .byte_array_from_slice(&buf)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmBatch<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, items: JString<'a>, max_dim: jint,
+) -> jint {
+    let s = to_str(&mut env, items);
+    thumb::thumb_warm_batch(&s, max_dim.max(0) as u32)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmCancel<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>,
+) {
+    thumb::thumb_warm_cancel();
 }
 
 // ---- remote ----

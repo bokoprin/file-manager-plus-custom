@@ -26,6 +26,12 @@ object FmCore {
     external fun listMediaDir(dir: String, kind: Int, showHidden: Boolean): String
     external fun decodeImage(path: String, maxDim: Int): ByteArray?
     external fun imageInfo(path: String): String
+    external fun thumbInit(cacheDir: String)
+    external fun thumbGet(key: String): ByteArray?
+    external fun thumbPut(key: String, data: ByteArray)
+    external fun extractExifThumb(path: String): ByteArray?
+    external fun thumbWarmBatch(items: String, maxDim: Int): Int
+    external fun thumbWarmCancel()
     external fun remoteList(conn: String, path: String): String
     external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
     external fun remoteUpload(conn: String, local: String, rpath: String): Boolean

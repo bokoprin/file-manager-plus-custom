@@ -8,6 +8,7 @@ class App : Application() {
         super.onCreate()
         Prefs.init(this)
         FmCore.extInit(Util.extRoot.absolutePath)
+        FmCore.thumbInit(cacheDir.absolutePath)
         applyTheme(Prefs.theme)
     }
 
