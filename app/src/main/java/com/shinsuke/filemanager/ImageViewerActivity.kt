@@ -108,10 +108,11 @@ class ImageViewerActivity : AppCompatActivity() {
 
         layoutMgr = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
         pager.layoutManager = layoutMgr
+        pager.itemAnimator = null
         PagerSnapHelper().attachToRecyclerView(pager)
         adapter = ViewerAdapter()
         pager.adapter = adapter
-        pager.scrollToPosition(currentPos)
+        layoutMgr.scrollToPositionWithOffset(currentPos, 0)
 
         thumbMgr = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
         thumbStrip.layoutManager = thumbMgr
@@ -152,10 +153,40 @@ class ImageViewerActivity : AppCompatActivity() {
                     showScrubPreview(currentPos)
                 } else if (!draggingStrip && wasDragging) {
                     clearFullDecodeQueue()
-                    pager.scrollToPosition(currentPos)
-                    scrubPreview.visibility = View.GONE
-                    adapter.notifyItemChanged(currentPos)
-                    prefetchAround(currentPos, lastDir)
+                    val pos = currentPos
+                    layoutMgr.scrollToPositionWithOffset(pos, 0)
+                    val item = items.getOrNull(pos)
+                    if (item != null) {
+                        val fKey = keyFor(item)
+                        val cached = fullCache.get(fKey)
+                        if (cached != null) {
+                            scrubPreview.setImageBitmap(cached)
+                            adapter.notifyItemChanged(pos)
+                            pager.post { if (!draggingStrip) scrubPreview.visibility = View.GONE }
+                        } else {
+                            val gen = viewerGen.get()
+                            viewerExec.execute {
+                                if (gen != viewerGen.get() || draggingStrip || currentPos != pos) return@execute
+                                val bmp = decodeItem(this@ImageViewerActivity, item) ?: run {
+                                    runOnUiThread {
+                                        if (!draggingStrip && currentPos == pos) scrubPreview.visibility = View.GONE
+                                    }
+                                    return@execute
+                                }
+                                fullCache.put(fKey, bmp)
+                                runOnUiThread {
+                                    if (!draggingStrip && currentPos == pos) {
+                                        scrubPreview.setImageBitmap(bmp)
+                                        adapter.notifyItemChanged(pos)
+                                        pager.post { if (!draggingStrip) scrubPreview.visibility = View.GONE }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        scrubPreview.visibility = View.GONE
+                    }
+                    prefetchAround(pos, lastDir)
                 }
             }
 
@@ -247,7 +278,7 @@ class ImageViewerActivity : AppCompatActivity() {
         lastDir = if (pos > old) 1 else -1
         currentPos = pos
         clearFullDecodeQueue()
-        pager.scrollToPosition(pos)
+        layoutMgr.scrollToPositionWithOffset(pos, 0)
         updateOverlayInfo()
         prefetchAround(pos, lastDir)
         thumbAdapter.notifyItemChanged(old)
