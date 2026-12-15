@@ -420,7 +420,7 @@ class ImageViewerActivity : AppCompatActivity() {
             holder.thumb.tag = key
             holder.border.visibility = if (position == currentPos) View.VISIBLE else View.GONE
             val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
-            ThumbLoader.load(this@ImageViewerActivity, key, MediaBrowserActivity.M_IMAGES, holder.thumb, uri, item.path)
+            ThumbEngine.load(this@ImageViewerActivity, key, MediaBrowserActivity.M_IMAGES, holder.thumb, uri, item.path)
             holder.itemView.setOnClickListener { jumpTo(position) }
         }
     }

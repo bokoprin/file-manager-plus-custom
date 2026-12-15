@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.util.AttributeSet
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -25,6 +26,8 @@ class FastScrollerView @JvmOverloads constructor(
     private val edgeTouchW = 40f * density
     private val trackPad = 12f * density
     private val bubbleGap = 12f * density
+
+    var onDragStateChanged: ((Boolean) -> Unit)? = null
 
     private var recycler: RecyclerView? = null
     private var labelProvider: ((Int) -> String)? = null
@@ -47,7 +50,7 @@ class FastScrollerView @JvmOverloads constructor(
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 13f * resources.displayMetrics.scaledDensity
+        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
         textAlign = Paint.Align.CENTER
     }
     private val rect = RectF()
@@ -196,6 +199,7 @@ class FastScrollerView @JvmOverloads constructor(
                     y >= cy - handleH && y <= cy + handleH
                 if (!inEdge && !inHandle) return false
                 dragging = true
+                onDragStateChanged?.invoke(true)
                 showTemporarily()
                 scrollFromY(y)
                 invalidate()
@@ -210,6 +214,7 @@ class FastScrollerView @JvmOverloads constructor(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!dragging) return false
                 dragging = false
+                onDragStateChanged?.invoke(false)
                 postDelayed(hideRunnable, 1800)
                 invalidate()
                 return true

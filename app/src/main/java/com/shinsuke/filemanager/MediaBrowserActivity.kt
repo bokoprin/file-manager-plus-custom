@@ -1,19 +1,13 @@
 package com.shinsuke.filemanager
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
-import android.util.LruCache
-import android.util.Size
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
@@ -39,7 +33,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.Executors
 
 class MediaBrowserActivity : AppCompatActivity() {
 
@@ -50,7 +43,6 @@ class MediaBrowserActivity : AppCompatActivity() {
         const val M_AUDIO = 2
         const val M_DOCS = 3
         const val M_RECENT = 4
-        private const val PAGE_SIZE = 200
     }
 
     private var mode = M_IMAGES
@@ -80,8 +72,6 @@ class MediaBrowserActivity : AppCompatActivity() {
     private lateinit var mediaAdapter: MediaAdapter
 
     private var loading = false
-    private var hasMore = true
-    private var offset = 0
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -137,7 +127,8 @@ class MediaBrowserActivity : AppCompatActivity() {
         folderAdapter = FolderAdapter()
         mediaAdapter = MediaAdapter()
 
-        findViewById<FastScrollerView>(R.id.fastScroller).attach(recycler) { pos ->
+        val fastScroller = findViewById<FastScrollerView>(R.id.fastScroller)
+        fastScroller.attach(recycler) { pos ->
             if (isShowingFolderList()) {
                 val b = filteredBuckets.getOrNull(pos) ?: return@attach ""
                 val ym = Util.formatYearMonth(b.latestMtime)
@@ -153,13 +144,17 @@ class MediaBrowserActivity : AppCompatActivity() {
                 if (top.isNotEmpty()) "$top\n${pos + 1} / ${filteredRows.size}" else "${pos + 1} / ${filteredRows.size}"
             }
         }
+        fastScroller.onDragStateChanged = { dragging ->
+            ThumbEngine.setFastScrolling(dragging)
+            if (!dragging) {
+                refreshVisibleAndPrefetch()
+            }
+        }
 
         recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                if (isShowingFolderList() || !hasMore || loading) return
-                val lm = rv.layoutManager as? LinearLayoutManager ?: return
-                if (dy > 0 && lm.findLastVisibleItemPosition() >= mediaAdapter.itemCount - 12) {
-                    fetchMediaBatch()
+            override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    prefetchVisibleRange()
                 }
             }
         })
@@ -331,8 +326,52 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private fun isGridCategory(): Boolean = mode == M_IMAGES || mode == M_VIDEOS
 
+    private fun refreshVisibleAndPrefetch() {
+        val lm = recycler.layoutManager as? LinearLayoutManager ?: return
+        val first = lm.findFirstVisibleItemPosition()
+        val last = lm.findLastVisibleItemPosition()
+        if (first != RecyclerView.NO_POSITION && last >= first) {
+            if (isShowingFolderList()) {
+                folderAdapter.notifyItemRangeChanged(first, last - first + 1)
+            } else {
+                mediaAdapter.notifyItemRangeChanged(first, last - first + 1)
+            }
+        }
+        prefetchVisibleRange()
+    }
+
+    private fun prefetchVisibleRange() {
+        if (!isGridCategory() && !isShowingFolderList()) return
+        val lm = recycler.layoutManager as? LinearLayoutManager ?: return
+        val first = lm.findFirstVisibleItemPosition()
+        val last = lm.findLastVisibleItemPosition()
+        if (first == RecyclerView.NO_POSITION || last < first) return
+        val out = ArrayList<ThumbPrefetchItem>()
+        if (isShowingFolderList()) {
+            val from = (first - 8).coerceAtLeast(0)
+            val to = (last + 16).coerceAtMost(filteredBuckets.size - 1)
+            for (i in from..to) {
+                val b = filteredBuckets[i]
+                val key = "b:$mode:${b.bucketId}:${b.latestId}"
+                val uri = if (b.latestId >= 0) Media.uriFor(b.latestId, mode) else null
+                out.add(ThumbPrefetchItem(key, mode, uri, b.samplePath))
+            }
+        } else {
+            val from = (first - 16).coerceAtLeast(0)
+            val to = (last + 16).coerceAtMost(filteredRows.size - 1)
+            for (i in from..to) {
+                val r = filteredRows[i]
+                val key = "m:$mode:${r.id}:${r.path ?: r.name}"
+                val uri = if (r.id >= 0) Media.uriFor(r.id, mode) else null
+                out.add(ThumbPrefetchItem(key, mode, uri, r.path))
+            }
+        }
+        ThumbEngine.prefetch(this, out)
+    }
+
     private fun reload() {
         actionMode?.finish()
+        ThumbEngine.clearPending()
         updateHeader()
         emptyBox.visibility = View.GONE
         if (isShowingFolderList()) {
@@ -346,10 +385,8 @@ class MediaBrowserActivity : AppCompatActivity() {
             recycler.adapter = mediaAdapter
             allRows.clear()
             filteredRows.clear()
-            offset = 0
-            hasMore = true
             mediaAdapter.submit(emptyList())
-            fetchMediaBatch()
+            fetchAllMedia()
         }
     }
 
@@ -420,14 +457,13 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchMediaBatch() {
-        if (loading || !hasMore) return
+    private fun fetchAllMedia() {
+        if (loading) return
         loading = true
         if (allRows.isEmpty()) loadingView.visibility = View.VISIBLE
         lifecycleScope.launch {
             val b = currentBucket
             val batch = withContext(Dispatchers.IO) {
-                hasMore = false
                 if (b != null && b.isFallbackDir) {
                     Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
                 } else {
@@ -440,6 +476,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 allRows.addAll(batch)
             }
             applyFilter()
+            recycler.post { prefetchVisibleRange() }
         }
     }
 
@@ -715,7 +752,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 val key = "b:$mode:${b.bucketId}:${b.latestId}"
                 thumb.tag = key
                 val uri = if (b.latestId >= 0) Media.uriFor(b.latestId, mode) else null
-                ThumbLoader.load(this@MediaBrowserActivity, key, mode, thumb, uri, b.samplePath)
+                ThumbEngine.load(this@MediaBrowserActivity, key, mode, thumb, uri, b.samplePath)
             } else {
                 val icon = holder.itemView.findViewById<ImageView>(R.id.icon)
                 val name = holder.itemView.findViewById<TextView>(R.id.name)
@@ -770,7 +807,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 val key = "m:$mode:${row.id}:${row.path ?: row.name}"
                 thumb.tag = key
                 val uri = if (row.id >= 0) uriFor(row) else null
-                ThumbLoader.load(this@MediaBrowserActivity, key, mode, thumb, uri, row.path)
+                ThumbEngine.load(this@MediaBrowserActivity, key, mode, thumb, uri, row.path)
                 holder.itemView.setOnClickListener { onClickRow(row) }
                 holder.itemView.setOnLongClickListener { startSelection(row); true }
             } else {
@@ -786,7 +823,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                     val key = "m:$mode:${row.id}:${row.path ?: row.name}"
                     icon.tag = key
                     val uri = if (row.id >= 0) uriFor(row) else null
-                    ThumbLoader.load(this@MediaBrowserActivity, key, mode, icon, uri, row.path)
+                    ThumbEngine.load(this@MediaBrowserActivity, key, mode, icon, uri, row.path)
                 } else {
                     icon.setImageResource(Util.iconFor(File(row.name)))
                 }
@@ -797,64 +834,5 @@ class MediaBrowserActivity : AppCompatActivity() {
                 holder.itemView.setOnLongClickListener { startSelection(row); true }
             }
         }
-    }
-}
-
-object ThumbLoader {
-    private val exec = Executors.newFixedThreadPool(4)
-    private val cache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
-    }
-
-    fun load(ctx: Context, key: String, mode: Int, iv: ImageView, uri: Uri?, path: String?) {
-        val cached = cache.get(key)
-        if (cached != null) {
-            iv.setImageBitmap(cached)
-            return
-        }
-        iv.setImageResource(if (mode == MediaBrowserActivity.M_VIDEOS) R.drawable.ic_video else R.drawable.ic_image)
-        exec.execute {
-            val bmp = decodeThumb(ctx, mode, uri, path)
-            if (bmp != null) {
-                cache.put(key, bmp)
-                iv.post {
-                    if (key == iv.tag) iv.setImageBitmap(bmp)
-                }
-            }
-        }
-    }
-
-    private fun decodeThumb(ctx: Context, mode: Int, uri: Uri?, path: String?): Bitmap? {
-        if (uri != null && Build.VERSION.SDK_INT >= 29) {
-            try {
-                ctx.contentResolver.loadThumbnail(uri, Size(256, 256), null)?.let { return it }
-            } catch (_: Throwable) {
-            }
-        }
-        if (path != null) {
-            val f = File(path)
-            if (f.exists()) {
-                if (mode == MediaBrowserActivity.M_VIDEOS) {
-                    try {
-                        @Suppress("DEPRECATION")
-                        ThumbnailUtils.createVideoThumbnail(path, MediaStore.Images.Thumbnails.MINI_KIND)?.let { return it }
-                    } catch (_: Throwable) {
-                    }
-                } else {
-                    try {
-                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeFile(path, opts)
-                        var sample = 1
-                        while (opts.outWidth / sample > 256 && opts.outHeight / sample > 256) {
-                            sample *= 2
-                        }
-                        val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                        BitmapFactory.decodeFile(path, decOpts)?.let { return it }
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        }
-        return null
     }
 }
