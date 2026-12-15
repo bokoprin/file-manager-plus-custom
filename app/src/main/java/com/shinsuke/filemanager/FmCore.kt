@@ -37,21 +37,25 @@ object FmCore {
 
     fun unesc(s: String): String {
         if (!s.contains('%')) return s
-        val sb = StringBuilder(s.length)
+        val out = java.io.ByteArrayOutputStream(s.length)
         var i = 0
         while (i < s.length) {
             val c = s[i]
             if (c == '%' && i + 2 < s.length) {
                 val code = s.substring(i + 1, i + 3).toIntOrNull(16)
                 if (code != null) {
-                    sb.append(code.toChar())
+                    out.write(code)
                     i += 3
                     continue
                 }
             }
-            sb.append(c)
+            if (c.code < 0x80) {
+                out.write(c.code)
+            } else {
+                out.write(c.toString().toByteArray(Charsets.UTF_8))
+            }
             i++
         }
-        return sb.toString()
+        return out.toString(Charsets.UTF_8.name())
     }
 }

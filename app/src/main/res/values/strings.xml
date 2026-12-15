@@ -56,4 +56,8 @@
     <string name="select_folder">保存先フォルダを選択</string>
     <string name="search_all">フォルダ内を再帰検索</string>
     <string name="about_text">ファイルマネージャー+\n超軽量・超高速ローカルファイル管理アプリ\n\n© 2026 shinsuke</string>
+    <string name="empty_items">アイテムがありません</string>
+    <string name="show_all_files">すべて表示</string>
+    <string name="show_folders">フォルダ表示</string>
+    <string name="select_here">ここに決定</string>
 </resources>

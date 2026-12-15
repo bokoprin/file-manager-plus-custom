@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<menu xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:id="@+id/media_refresh" android:title="@string/refresh" />
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/media_toggle_view"
+        android:title="@string/show_all_files"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/media_refresh"
+        android:title="@string/refresh"
+        app:showAsAction="never" />
 </menu>

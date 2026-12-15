@@ -213,11 +213,14 @@ class MainActivity : AppCompatActivity() {
             }
             launch {
                 val r = withContext(Dispatchers.IO) {
-                    val rows = Media.query(
+                    val rows = Media.queryPaged(
                         this@MainActivity,
                         MediaStore.Files.getContentUri("external"),
                         null, null,
-                        "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC LIMIT 2000"
+                        MediaStore.Files.FileColumns.DATE_MODIFIED,
+                        true,
+                        2000,
+                        0
                     )
                     longArrayOf(rows.size.toLong(), rows.sumOf { it.size })
                 }

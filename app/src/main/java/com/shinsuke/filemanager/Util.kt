@@ -8,29 +8,30 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 object Util {
     val extRoot: File get() = Environment.getExternalStorageDirectory()
 
-    private val sizeFmt1 = SimpleDateFormat("#,##0.0", Locale.US)
-
     fun formatSize(b: Long): String {
         if (b < 1024) return "$b B"
         val kb = b / 1024.0
-        if (kb < 1024) return "${sizeFmt1.format(kb)} KB"
+        if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
         val mb = kb / 1024.0
-        if (mb < 1024) return "${sizeFmt1.format(mb)} MB"
+        if (mb < 1024) return String.format(Locale.US, "%.1f MB", mb)
         val gb = mb / 1024.0
         if (gb < 1024) return String.format(Locale.US, "%.1f GB", gb)
         return String.format(Locale.US, "%.2f TB", gb / 1024.0)
     }
 
-    private val timeFmt = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US)
+    private val timeFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.US)
 
-    fun formatTime(m: Long): String = timeFmt.format(Date(m))
+    fun formatTime(m: Long): String =
+        timeFmt.format(Instant.ofEpochMilli(m).atZone(ZoneId.systemDefault()))
 
     fun mimeFor(f: File): String {
         val ext = f.extension.lowercase()
