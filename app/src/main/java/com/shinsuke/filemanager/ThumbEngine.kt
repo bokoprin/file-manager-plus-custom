@@ -151,13 +151,13 @@ object ThumbEngine {
                     sb.append(escParam(key)).append('\u0001').append(escParam(path)).append('\u0002')
                     count++
                     if (count >= 200) {
-                        FmCore.thumbWarmBatch(sb.toString(), 112)
+                        FmCore.thumbWarmBatch(sb.toString(), 224)
                         sb.setLength(0)
                         count = 0
                     }
                 }
                 if (count > 0 && wGen == warmGen.get()) {
-                    FmCore.thumbWarmBatch(sb.toString(), 112)
+                    FmCore.thumbWarmBatch(sb.toString(), 224)
                 }
             } finally {
                 Thread.currentThread().priority = prevPri

@@ -198,6 +198,7 @@ class FastScrollerView @JvmOverloads constructor(
                 val inHandle = active && x >= width - handleW - 10f * density &&
                     y >= cy - handleH && y <= cy + handleH
                 if (!inEdge && !inHandle) return false
+                rv.stopScroll()
                 dragging = true
                 onDragStateChanged?.invoke(true)
                 showTemporarily()
@@ -213,6 +214,7 @@ class FastScrollerView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!dragging) return false
+                rv.stopScroll()
                 dragging = false
                 onDragStateChanged?.invoke(false)
                 postDelayed(hideRunnable, 1800)

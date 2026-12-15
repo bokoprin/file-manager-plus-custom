@@ -31,6 +31,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -86,7 +87,7 @@ class MediaBrowserActivity : AppCompatActivity() {
     private lateinit var folderAdapter: FolderAdapter
     private lateinit var mediaAdapter: MediaAdapter
 
-    private var loading = false
+    private var loadJob: Job? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -489,6 +490,7 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private fun reload() {
+        loadJob?.cancel()
         actionMode?.finish()
         ThumbEngine.cancelWarmup()
         ThumbEngine.clearPending()
@@ -596,14 +598,12 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private fun fetchFolders() {
-        if (loading) return
-        loading = true
+        loadJob?.cancel()
         loadingView.visibility = View.VISIBLE
-        lifecycleScope.launch {
+        loadJob = lifecycleScope.launch {
             val res = withContext(Dispatchers.IO) {
                 Media.queryBuckets(this@MediaBrowserActivity, baseUri(), mode, Prefs.showHidden)
             }
-            loading = false
             loadingView.visibility = View.GONE
             allBuckets.clear()
             allBuckets.addAll(res)
@@ -613,19 +613,23 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private fun fetchAllMedia() {
-        if (loading) return
-        loading = true
+        loadJob?.cancel()
         if (allRows.isEmpty()) loadingView.visibility = View.VISIBLE
-        lifecycleScope.launch {
+        loadJob = lifecycleScope.launch {
             val b = currentBucket
             val batch = withContext(Dispatchers.IO) {
                 if (b != null && b.isFallbackDir) {
                     Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
                 } else {
-                    queryAllRows()
+                    val ms = queryAllRows()
+                    if (ms.isEmpty() && b?.samplePath != null && Media.hasAllAccess()) {
+                        val parent = File(b.samplePath).parentFile
+                        if (parent != null && parent.isDirectory) {
+                            Media.queryFallbackFiles(parent.absolutePath, mode, Prefs.showHidden)
+                        } else ms
+                    } else ms
                 }
             }
-            loading = false
             loadingView.visibility = View.GONE
             if (batch.isNotEmpty()) {
                 allRows.addAll(batch)

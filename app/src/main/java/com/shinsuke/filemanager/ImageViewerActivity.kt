@@ -79,7 +79,21 @@ class ImageViewerActivity : AppCompatActivity() {
     private val viewerExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, viewerLifoQueue)
     private val viewerGen = AtomicInteger(0)
 
+    private val midLifoQueue = object : LinkedBlockingDeque<Runnable>() {
+        override fun offer(e: Runnable): Boolean = super.offerFirst(e)
+        override fun offer(e: Runnable, timeout: Long, unit: TimeUnit): Boolean =
+            super.offerFirst(e, timeout, unit)
+        override fun take(): Runnable = super.takeFirst()
+        override fun poll(): Runnable? = super.pollFirst()
+        override fun poll(timeout: Long, unit: TimeUnit): Runnable? = super.pollFirst(timeout, unit)
+    }
+    private val midExec = ThreadPoolExecutor(4, 4, 30L, TimeUnit.SECONDS, midLifoQueue)
+    private val midGen = AtomicInteger(0)
+
     private val fullCache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val midCache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
@@ -213,8 +227,9 @@ class ImageViewerActivity : AppCompatActivity() {
                     thumbAdapter.notifyItemChanged(old)
                     thumbAdapter.notifyItemChanged(bestPos)
                     scrubStepCount++
-                    if (scrubStepCount % 8 == 0) {
-                        prefetchThumbnails(bestPos, lastDir, 45, 8)
+                    if (scrubStepCount % 6 == 0) {
+                        prefetchMid(bestPos, lastDir, 16, 4)
+                        prefetchThumbnails(bestPos, lastDir, 40, 8)
                     }
                 }
             }
@@ -232,8 +247,12 @@ class ImageViewerActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         clearFullDecodeQueue()
+        midGen.incrementAndGet()
+        midLifoQueue.clear()
         viewerExec.shutdownNow()
+        midExec.shutdownNow()
         fullCache.evictAll()
+        midCache.evictAll()
     }
 
     private fun clearFullDecodeQueue() {
@@ -250,15 +269,33 @@ class ImageViewerActivity : AppCompatActivity() {
             scrubPreview.setImageBitmap(it)
             return
         }
-        val tKey = thumbKeyFor(item)
-        ThumbEngine.getCached(tKey)?.let {
-            scrubPreview.tag = tKey
+        midCache.get(fKey)?.let {
+            scrubPreview.tag = fKey
             scrubPreview.setImageBitmap(it)
             return
         }
-        scrubPreview.tag = tKey
-        val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
-        ThumbEngine.load(this, tKey, MediaBrowserActivity.M_IMAGES, scrubPreview, uri, item.path)
+        val tKey = thumbKeyFor(item)
+        scrubPreview.tag = fKey
+        val cachedThumb = ThumbEngine.getCached(tKey)
+        if (cachedThumb != null) {
+            scrubPreview.setImageBitmap(cachedThumb)
+        } else {
+            val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
+            ThumbEngine.load(this, tKey, MediaBrowserActivity.M_IMAGES, scrubPreview, uri, item.path, 224)
+        }
+        val mGen = midGen.get()
+        midExec.execute {
+            if (mGen != midGen.get() || scrubPreview.tag != fKey) return@execute
+            val bmp = decodeMid(this, item) ?: return@execute
+            midCache.put(fKey, bmp)
+            if (scrubPreview.tag == fKey && draggingStrip) {
+                scrubPreview.post {
+                    if (scrubPreview.tag == fKey && draggingStrip) {
+                        scrubPreview.setImageBitmap(bmp)
+                    }
+                }
+            }
+        }
     }
 
     private fun scrollThumbToCenter(pos: Int, smooth: Boolean) {
@@ -421,9 +458,94 @@ class ImageViewerActivity : AppCompatActivity() {
             }
         }
         if (dir == 0) {
+            prefetchMid(pos, 1, 16, 16)
             prefetchThumbnails(pos, 1, 50, 50)
         } else {
+            prefetchMid(pos, dir, 24, 8)
             prefetchThumbnails(pos, dir, 60, 15)
+        }
+    }
+
+    private fun prefetchMid(pos: Int, dir: Int, ahead: Int, behind: Int) {
+        val d = if (dir == 0) 1 else dir
+        midGen.incrementAndGet()
+        midLifoQueue.clear()
+        val mGen = midGen.get()
+        val maxStep = maxOf(ahead, behind)
+        for (step in 1..maxStep) {
+            if (step <= ahead) {
+                val fIdx = pos + step * d
+                if (fIdx in items.indices) {
+                    val it = items[fIdx]
+                    val k = keyFor(it)
+                    if (midCache.get(k) == null && fullCache.get(k) == null) {
+                        midExec.execute {
+                            if (mGen != midGen.get()) return@execute
+                            decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
+                        }
+                    }
+                }
+            }
+            if (step <= behind) {
+                val bIdx = pos - step * d
+                if (bIdx in items.indices) {
+                    val it = items[bIdx]
+                    val k = keyFor(it)
+                    if (midCache.get(k) == null && fullCache.get(k) == null) {
+                        midExec.execute {
+                            if (mGen != midGen.get()) return@execute
+                            decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodeMid(ctx: Context, item: ViewerItem): Bitmap? {
+        val midDim = 512
+        val path = item.path
+        if (path != null && File(path).canRead()) {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= midDim &&
+                        bounds.outHeight / (sample * 2) >= midDim
+                    ) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    BitmapFactory.decodeFile(path, opts)?.let { return it }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val uri = uriFor(item) ?: return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                while (bounds.outWidth / (sample * 2) >= midDim &&
+                    bounds.outHeight / (sample * 2) >= midDim
+                ) {
+                    sample *= 2
+                }
+            }
+            ctx.contentResolver.openInputStream(uri)?.use {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
