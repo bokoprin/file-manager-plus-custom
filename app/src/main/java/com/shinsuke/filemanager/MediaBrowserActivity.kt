@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Menu
 import android.view.MenuItem
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -33,8 +34,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 class MediaBrowserActivity : AppCompatActivity() {
+
+    sealed class GridEntry {
+        data class DateTile(val ym: String, val day: String, val dow: String, val mtime: Long) : GridEntry()
+        data class MediaItem(val row: MediaRow) : GridEntry()
+    }
 
     companion object {
         const val EXTRA_MODE = "mode"
@@ -54,6 +64,11 @@ class MediaBrowserActivity : AppCompatActivity() {
     private val filteredBuckets = ArrayList<MediaBucket>()
     private val allRows = ArrayList<MediaRow>()
     private val filteredRows = ArrayList<MediaRow>()
+    private val displayEntries = ArrayList<GridEntry>()
+
+    private val spanSteps = intArrayOf(2, 3, 4, 5, 6, 8, 10, 11)
+    private var pinchScale = 1f
+    private var isPinching = false
 
     private val selected = LinkedHashMap<String, MediaRow>()
     private var actionMode: ActionMode? = null
@@ -135,19 +150,67 @@ class MediaBrowserActivity : AppCompatActivity() {
                 val head = if (ym.isNotEmpty()) "$ym (${b.name})" else b.name
                 "$head\n${pos + 1} / ${filteredBuckets.size}"
             } else {
-                val r = filteredRows.getOrNull(pos) ?: return@attach ""
-                val top = when (Prefs.mediaSortKey) {
-                    0 -> r.name.take(1).uppercase()
-                    1 -> Util.formatSize(r.size)
-                    else -> Util.formatYearMonth(r.mtime)
+                val entry = displayEntries.getOrNull(pos) ?: return@attach ""
+                when (entry) {
+                    is GridEntry.DateTile -> "${entry.ym}/${entry.day}\n${pos + 1} / ${displayEntries.size}"
+                    is GridEntry.MediaItem -> {
+                        val r = entry.row
+                        val top = when (Prefs.mediaSortKey) {
+                            0 -> r.name.take(1).uppercase()
+                            1 -> Util.formatSize(r.size)
+                            else -> Util.formatYearMonth(r.mtime)
+                        }
+                        if (top.isNotEmpty()) "$top\n${pos + 1} / ${displayEntries.size}" else "${pos + 1} / ${displayEntries.size}"
+                    }
                 }
-                if (top.isNotEmpty()) "$top\n${pos + 1} / ${filteredRows.size}" else "${pos + 1} / ${filteredRows.size}"
             }
         }
         fastScroller.onDragStateChanged = { dragging ->
             ThumbEngine.setFastScrolling(dragging)
             if (!dragging) {
                 refreshVisibleAndPrefetch()
+            }
+        }
+
+        val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                if (isShowingFolderList() || !isGridCategory() || Prefs.mediaViewMode == 0 || Prefs.mediaViewMode == 2) {
+                    return false
+                }
+                isPinching = true
+                pinchScale = 1f
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                pinchScale *= detector.scaleFactor
+                if (pinchScale < 0.82f) {
+                    changeGridSpan(1)
+                    pinchScale = 1f
+                } else if (pinchScale > 1.22f) {
+                    changeGridSpan(-1)
+                    pinchScale = 1f
+                }
+                return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                isPinching = false
+                pinchScale = 1f
+            }
+        })
+
+        recycler.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (event.pointerCount >= 2 || isPinching) {
+                if (event.actionMasked == android.view.MotionEvent.ACTION_UP ||
+                    event.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+                ) {
+                    isPinching = false
+                }
+                true
+            } else {
+                false
             }
         }
 
@@ -317,11 +380,24 @@ class MediaBrowserActivity : AppCompatActivity() {
         if (!isGridCategory()) return 1
         return when (Prefs.mediaViewMode) {
             0, 2 -> 1
-            1 -> 4
-            3 -> 3
-            4 -> 2
-            else -> 4
+            else -> Prefs.mediaGridSpan
         }
+    }
+
+    private fun changeGridSpan(stepDelta: Int) {
+        val curSpan = Prefs.mediaGridSpan
+        var idx = spanSteps.indexOfFirst { it >= curSpan }
+        if (idx < 0) idx = spanSteps.size - 1
+        val nextIdx = (idx + stepDelta).coerceIn(0, spanSteps.size - 1)
+        val newSpan = spanSteps[nextIdx]
+        if (newSpan == curSpan) return
+        Prefs.mediaGridSpan = newSpan
+        val lm = recycler.layoutManager as? GridLayoutManager ?: return
+        val firstPos = lm.findFirstVisibleItemPosition().coerceAtLeast(0)
+        lm.spanCount = newSpan
+        mediaAdapter.notifyDataSetChanged()
+        lm.scrollToPositionWithOffset(firstPos, 0)
+        prefetchVisibleRange()
     }
 
     private fun isGridCategory(): Boolean = mode == M_IMAGES || mode == M_VIDEOS
@@ -424,8 +500,43 @@ class MediaBrowserActivity : AppCompatActivity() {
             if (query.isEmpty()) filteredRows.addAll(allRows)
             else filteredRows.addAll(allRows.filter { it.name.contains(query, true) })
             if (currentBucket?.isFallbackDir == true) sortRows(filteredRows)
-            mediaAdapter.submit(ArrayList(filteredRows))
+            buildDisplayEntries()
+            mediaAdapter.submit(ArrayList(displayEntries))
             showEmpty(filteredRows.isEmpty())
+        }
+    }
+
+    private val dateDayKeyFmt = DateTimeFormatter.ofPattern("yyyy/MM/dd", Locale.US)
+    private val dateYmFmt = DateTimeFormatter.ofPattern("yyyy/MM", Locale.US)
+    private val dateDayFmt = DateTimeFormatter.ofPattern("dd", Locale.US)
+    private val dateDowFmt = DateTimeFormatter.ofPattern("EEE", Locale.US)
+
+    private fun buildDisplayEntries() {
+        displayEntries.clear()
+        val showDates = Prefs.showDateHeaders && gridSpanForFiles() > 1 && isGridCategory()
+        if (!showDates) {
+            for (r in filteredRows) displayEntries.add(GridEntry.MediaItem(r))
+            return
+        }
+        val zone = ZoneId.systemDefault()
+        var lastDay = ""
+        for (r in filteredRows) {
+            if (r.mtime > 0L) {
+                val zdt = Instant.ofEpochMilli(r.mtime).atZone(zone)
+                val dayKey = dateDayKeyFmt.format(zdt)
+                if (dayKey != lastDay) {
+                    lastDay = dayKey
+                    displayEntries.add(
+                        GridEntry.DateTile(
+                            dateYmFmt.format(zdt),
+                            dateDayFmt.format(zdt),
+                            dateDowFmt.format(zdt),
+                            r.mtime
+                        )
+                    )
+                }
+            }
+            displayEntries.add(GridEntry.MediaItem(r))
         }
     }
 
@@ -522,10 +633,12 @@ class MediaBrowserActivity : AppCompatActivity() {
         val rowSort = v.findViewById<View>(R.id.rowSort)
         val tvSortValue = v.findViewById<TextView>(R.id.tvSortValue)
         val cbShowHidden = v.findViewById<CheckBox>(R.id.cbShowHidden)
+        val cbShowDateHeaders = v.findViewById<CheckBox>(R.id.cbShowDateHeaders)
 
         cbApplyAll.isChecked = Prefs.applyAllFolders
         cbHideName.isChecked = Prefs.hideFileName
         cbShowHidden.isChecked = Prefs.showHidden
+        cbShowDateHeaders.isChecked = Prefs.showDateHeaders
 
         val checkedId = when (Prefs.mediaViewMode) {
             0 -> R.id.rbList
@@ -575,14 +688,24 @@ class MediaBrowserActivity : AppCompatActivity() {
                 Prefs.mediaViewMode = when (rgView.checkedRadioButtonId) {
                     R.id.rbList -> 0
                     R.id.rbCompact -> 2
-                    R.id.rbGrid3 -> 3
-                    R.id.rbGrid2 -> 4
-                    else -> 1
+                    R.id.rbGrid3 -> {
+                        Prefs.mediaGridSpan = 3
+                        3
+                    }
+                    R.id.rbGrid2 -> {
+                        Prefs.mediaGridSpan = 2
+                        4
+                    }
+                    else -> {
+                        Prefs.mediaGridSpan = 4
+                        1
+                    }
                 }
                 Prefs.hideFileName = cbHideName.isChecked
                 Prefs.mediaSortKey = tempSortKey
                 Prefs.mediaSortAsc = tempSortAsc
                 Prefs.showHidden = cbShowHidden.isChecked
+                Prefs.showDateHeaders = cbShowDateHeaders.isChecked
                 reload()
             }
             .setNegativeButton(R.string.cancel, null)
@@ -771,67 +894,90 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private inner class MediaAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private var data: List<MediaRow> = emptyList()
+        private var data: List<GridEntry> = emptyList()
 
-        fun submit(l: List<MediaRow>) {
+        fun submit(l: List<GridEntry>) {
             data = l
             notifyDataSetChanged()
         }
 
-        override fun getItemViewType(position: Int) = if (gridSpanForFiles() > 1) 1 else 0
+        override fun getItemViewType(position: Int): Int {
+            return when (data[position]) {
+                is GridEntry.DateTile -> 2
+                is GridEntry.MediaItem -> if (gridSpanForFiles() > 1) 1 else 0
+            }
+        }
 
         override fun getItemCount() = data.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             val inflater = android.view.LayoutInflater.from(parent.context)
-            return if (viewType == 1) {
-                object : RecyclerView.ViewHolder(inflater.inflate(R.layout.item_media_grid, parent, false)) {}
-            } else {
-                object : RecyclerView.ViewHolder(inflater.inflate(R.layout.item_file, parent, false)) {}
+            val layout = when (viewType) {
+                2 -> R.layout.item_media_date
+                1 -> R.layout.item_media_grid
+                else -> R.layout.item_file
             }
+            return object : RecyclerView.ViewHolder(inflater.inflate(layout, parent, false)) {}
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val row = data[position]
-            val isSel = selected.containsKey(rowKey(row))
-            if (holder.itemViewType == 1) {
-                val thumb = holder.itemView.findViewById<ImageView>(R.id.thumb)
-                val name = holder.itemView.findViewById<TextView>(R.id.name)
-                val check = holder.itemView.findViewById<View>(R.id.check)
-                name.visibility = if (Prefs.hideFileName) View.GONE else View.VISIBLE
-                name.text = row.name
-                check.visibility = if (isSel) View.VISIBLE else View.GONE
-                holder.itemView.setBackgroundColor(
-                    if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
-                )
-                val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
-                thumb.tag = key
-                val uri = if (row.id >= 0) uriFor(row) else null
-                ThumbEngine.load(this@MediaBrowserActivity, key, mode, thumb, uri, row.path)
-                holder.itemView.setOnClickListener { onClickRow(row) }
-                holder.itemView.setOnLongClickListener { startSelection(row); true }
-            } else {
-                val icon = holder.itemView.findViewById<ImageView>(R.id.icon)
-                val name = holder.itemView.findViewById<TextView>(R.id.name)
-                val sub = holder.itemView.findViewById<TextView>(R.id.sub)
-                val check = holder.itemView.findViewById<View>(R.id.check)
-                check.visibility = if (isSel) View.VISIBLE else View.GONE
-                holder.itemView.setBackgroundColor(
-                    if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
-                )
-                if (isGridCategory()) {
-                    val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
-                    icon.tag = key
-                    val uri = if (row.id >= 0) uriFor(row) else null
-                    ThumbEngine.load(this@MediaBrowserActivity, key, mode, icon, uri, row.path)
-                } else {
-                    icon.setImageResource(Util.iconFor(File(row.name)))
+            when (val entry = data[position]) {
+                is GridEntry.DateTile -> {
+                    val tvYm = holder.itemView.findViewById<TextView>(R.id.tvDateYm)
+                    val tvDay = holder.itemView.findViewById<TextView>(R.id.tvDateDay)
+                    val tvDow = holder.itemView.findViewById<TextView>(R.id.tvDateDow)
+                    tvYm.text = entry.ym
+                    tvDay.text = entry.day
+                    tvDow.text = entry.dow
+                    val compact = gridSpanForFiles() >= 8
+                    tvYm.textSize = if (compact) 7.5f else 10f
+                    tvDay.textSize = if (compact) 12f else 18f
+                    tvDow.textSize = if (compact) 7.5f else 10f
                 }
-                name.text = row.name
-                sub.visibility = if (Prefs.mediaViewMode == 2) View.GONE else View.VISIBLE
-                sub.text = "${Util.formatSize(row.size)} ・ ${Util.formatTime(row.mtime)}"
-                holder.itemView.setOnClickListener { onClickRow(row) }
-                holder.itemView.setOnLongClickListener { startSelection(row); true }
+                is GridEntry.MediaItem -> {
+                    val row = entry.row
+                    val isSel = selected.containsKey(rowKey(row))
+                    if (holder.itemViewType == 1) {
+                        val thumb = holder.itemView.findViewById<ImageView>(R.id.thumb)
+                        val name = holder.itemView.findViewById<TextView>(R.id.name)
+                        val check = holder.itemView.findViewById<View>(R.id.check)
+                        val span = gridSpanForFiles()
+                        name.visibility = if (Prefs.hideFileName || span >= 5) View.GONE else View.VISIBLE
+                        name.text = row.name
+                        check.visibility = if (isSel) View.VISIBLE else View.GONE
+                        holder.itemView.setBackgroundColor(
+                            if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
+                        )
+                        val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
+                        thumb.tag = key
+                        val uri = if (row.id >= 0) uriFor(row) else null
+                        ThumbEngine.load(this@MediaBrowserActivity, key, mode, thumb, uri, row.path)
+                        holder.itemView.setOnClickListener { onClickRow(row) }
+                        holder.itemView.setOnLongClickListener { startSelection(row); true }
+                    } else {
+                        val icon = holder.itemView.findViewById<ImageView>(R.id.icon)
+                        val name = holder.itemView.findViewById<TextView>(R.id.name)
+                        val sub = holder.itemView.findViewById<TextView>(R.id.sub)
+                        val check = holder.itemView.findViewById<View>(R.id.check)
+                        check.visibility = if (isSel) View.VISIBLE else View.GONE
+                        holder.itemView.setBackgroundColor(
+                            if (isSel) ContextCompat.getColor(this@MediaBrowserActivity, R.color.select_bg) else 0
+                        )
+                        if (isGridCategory()) {
+                            val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
+                            icon.tag = key
+                            val uri = if (row.id >= 0) uriFor(row) else null
+                            ThumbEngine.load(this@MediaBrowserActivity, key, mode, icon, uri, row.path)
+                        } else {
+                            icon.setImageResource(Util.iconFor(File(row.name)))
+                        }
+                        name.text = row.name
+                        sub.visibility = if (Prefs.mediaViewMode == 2) View.GONE else View.VISIBLE
+                        sub.text = "${Util.formatSize(row.size)} ・ ${Util.formatTime(row.mtime)}"
+                        holder.itemView.setOnClickListener { onClickRow(row) }
+                        holder.itemView.setOnLongClickListener { startSelection(row); true }
+                    }
+                }
             }
         }
     }

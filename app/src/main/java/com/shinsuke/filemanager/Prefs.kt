@@ -51,6 +51,14 @@ object Prefs {
         get() = sp.getBoolean("apply_all_folders", true)
         set(v) { sp.edit().putBoolean("apply_all_folders", v).apply() }
 
+    var mediaGridSpan: Int
+        get() = sp.getInt("media_grid_span", 4).coerceIn(2, 11)
+        set(v) { sp.edit().putInt("media_grid_span", v.coerceIn(2, 11)).apply() }
+
+    var showDateHeaders: Boolean
+        get() = sp.getBoolean("show_date_headers", false)
+        set(v) { sp.edit().putBoolean("show_date_headers", v).apply() }
+
     fun favorites(ctx: Context): MutableSet<String> =
         HashSet(ctx.getSharedPreferences(F, Context.MODE_PRIVATE).getStringSet("favs", emptySet()) ?: emptySet())
 
