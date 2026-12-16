@@ -7,3 +7,6 @@ local.properties
 rust/target/
 *.apk
 .DS_Store
+*.jks
+*.keystore
+keystore.properties

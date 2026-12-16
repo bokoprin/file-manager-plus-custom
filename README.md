@@ -35,7 +35,7 @@ cd .. && ./gradlew assembleRelease
 Android Studioで開いてもそのままビルド可能。
 
 ### 署名
-`app/keystore/fm.jks`（alias: fm / password: <your-password>）でリリース署名済み。
+ローカルの `keystore.properties`（Git管理外）または環境変数（`FM_KEYSTORE_FILE`, `FM_KEYSTORE_PASSWORD`, `FM_KEY_ALIAS`, `FM_KEY_PASSWORD`）でリリース署名を設定します。
 再作成する場合:
 ```bash
 keytool -genkeypair -keystore app/keystore/fm.jks -alias fm -keyalg RSA -keysize 2048 -validity 10000 -storepass <your-password> -keypass <your-password> -dname "CN=FileManager Plus"

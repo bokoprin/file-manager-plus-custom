@@ -1,7 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String =
+    keystoreProps.getProperty(propKey) ?: System.getenv(envKey) ?: ""
 
 android {
     namespace = "com.shinsuke.filemanager"
@@ -16,12 +28,18 @@ android {
         versionName = "2.0"
     }
 
+    val ksPath = signingProp("storeFile", "FM_KEYSTORE_FILE")
+    val ksFile = if (ksPath.isNotEmpty()) file(ksPath) else null
+    val hasKeystore = ksFile != null && ksFile.exists()
+
     signingConfigs {
-        create("release") {
-            storeFile = file("keystore/fm.jks")
-            storePassword = System.getenv("FM_KEYSTORE_PASSWORD") ?: ""
-            keyAlias = "fm"
-            keyPassword = System.getenv("FM_KEYSTORE_PASSWORD") ?: ""
+        if (hasKeystore) {
+            create("release") {
+                storeFile = ksFile
+                storePassword = signingProp("storePassword", "FM_KEYSTORE_PASSWORD")
+                keyAlias = signingProp("keyAlias", "FM_KEY_ALIAS")
+                keyPassword = signingProp("keyPassword", "FM_KEY_PASSWORD")
+            }
         }
     }
 
@@ -30,7 +48,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            if (hasKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
