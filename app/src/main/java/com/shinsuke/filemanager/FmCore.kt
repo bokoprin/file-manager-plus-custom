@@ -50,10 +50,14 @@ object FmCore {
     ): Int
     external fun microGetIntoBitmap(hash: Long, dstBitmap: Bitmap): Boolean
     external fun ultraPutHash(hash: Long, data: ByteArray): Boolean
+    external fun ultraHasHash(hash: Long): Boolean
+    external fun thumbCacheFlags(hash: Long): Int
     external fun microPutHash(hash: Long, data: ByteArray): Boolean
     external fun thumbFlush()
     external fun thumbSetWarmPaused(paused: Boolean)
+    external fun thumbWarmGeneration(): Long
     external fun thumbWarmExifBatch(items: String): Int
+    external fun thumbWarmExifBatchGen(items: String, expectedGen: Long): Int
     external fun fillDirectBufferFromMmap(
         hashes: LongArray,
         tileDim: Int,

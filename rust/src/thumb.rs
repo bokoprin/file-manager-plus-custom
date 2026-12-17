@@ -413,6 +413,7 @@ static ULTRA_PACK: OnceLock<RwLock<Option<Arc<SegmentedMmapPack>>>> = OnceLock::
 static MICRO_PACK: OnceLock<RwLock<Option<Arc<SegmentedMmapPack>>>> = OnceLock::new();
 static WARM_CANCEL: AtomicBool = AtomicBool::new(false);
 static WARM_PAUSED: AtomicBool = AtomicBool::new(false);
+static WARM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn thumb_set_warm_paused(paused: bool) {
     WARM_PAUSED.store(paused, Ordering::Relaxed);
@@ -601,6 +602,27 @@ pub fn micro_put(key: &str, data: &[u8]) {
 
 pub fn ultra_put_hash(hash: u64, data: &[u8]) -> bool {
     current_ultra().map(|up| up.put_hash(hash, data)).unwrap_or(false)
+}
+
+pub fn thumb_cache_flags(hash: u64) -> i32 {
+    let mut flags = 0;
+    if current_ultra()
+        .map(|up| up.index.contains(hash))
+        .unwrap_or(false)
+    {
+        flags |= 1;
+    }
+    if current_micro()
+        .map(|mp| mp.index.contains(hash))
+        .unwrap_or(false)
+    {
+        flags |= 2;
+    }
+    flags
+}
+
+pub fn ultra_has_hash(hash: u64) -> bool {
+    (thumb_cache_flags(hash) & 1) != 0
 }
 
 pub fn micro_put_hash(hash: u64, data: &[u8]) -> bool {
@@ -922,8 +944,13 @@ fn parse_ifd1_thumb(tiff: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+pub fn thumb_warm_generation() -> u64 {
+    WARM_GENERATION.load(Ordering::Acquire)
+}
+
 pub fn thumb_warm_cancel() {
     WARM_CANCEL.store(true, Ordering::Relaxed);
+    WARM_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 fn encode_thumb_jpeg(path: &str, max_dim: u32) -> Option<Vec<u8>> {
@@ -1000,12 +1027,28 @@ fn dyn_to_rgb565_le(img: &image::DynamicImage, dim: u32) -> Vec<u8> {
 }
 
 pub fn thumb_warm_exif_batch(items: &str) -> i32 {
-    WARM_CANCEL.store(false, Ordering::Relaxed);
-    let mut todo: Vec<(u64, &str)> = Vec::new();
+    let gen = WARM_GENERATION.load(Ordering::Acquire);
+    thumb_warm_exif_batch_gen(items, gen)
+}
+
+pub fn thumb_warm_exif_batch_gen(items: &str, expected_gen: u64) -> i32 {
+    if expected_gen != WARM_GENERATION.load(Ordering::Acquire) {
+        return 0;
+    }
+    let up = current_ultra();
     let mp = current_micro();
+    let mut added: i32 = 0;
     for entry in items.split(S2) {
         if entry.is_empty() {
             continue;
+        }
+        while WARM_PAUSED.load(Ordering::Relaxed)
+            && WARM_GENERATION.load(Ordering::Acquire) == expected_gen
+        {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        if WARM_GENERATION.load(Ordering::Acquire) != expected_gen {
+            break;
         }
         let mut it = entry.splitn(2, S1);
         let Some(h_str) = it.next() else { continue };
@@ -1014,53 +1057,39 @@ pub fn thumb_warm_exif_batch(items: &str) -> i32 {
             continue;
         };
         let h = h_i64 as u64;
-        if let Some(ref p) = mp {
-            if p.index.get(h).is_some() {
-                continue;
-            }
+        let has_u = up.as_ref().map(|p| p.index.contains(h)).unwrap_or(false);
+        let has_m = mp.as_ref().map(|p| p.index.contains(h)).unwrap_or(false);
+        if has_u && has_m {
+            continue;
         }
-        todo.push((h, path));
-    }
-    if todo.is_empty() {
-        return 0;
-    }
-    let n_threads = 4usize.min(todo.len());
-    let chunk_size = (todo.len() + n_threads - 1) / n_threads;
-    let added = std::sync::atomic::AtomicI32::new(0);
-    std::thread::scope(|s| {
-        for chunk in todo.chunks(chunk_size) {
-            let added_ref = &added;
-            s.spawn(move || {
-                for &(h, path) in chunk {
-                    while WARM_PAUSED.load(Ordering::Relaxed)
-                        && !WARM_CANCEL.load(Ordering::Relaxed)
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
-                    }
-                    if WARM_CANCEL.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Some(exif) = extract_exif_thumb(path) else {
-                        continue;
-                    };
-                    let Ok(mut img) = image::load_from_memory(&exif) else {
-                        continue;
-                    };
-                    let ori = crate::img::read_exif_orientation(path);
-                    if ori != 1 {
-                        img = crate::img::apply_orientation(img, ori);
-                    }
-                    let m64 = dyn_to_rgb565_le(&img, MICRO_DIM as u32);
-                    let u32_raw = dyn_to_rgb565_le(&img, ULTRA_DIM as u32);
-                    micro_put_hash(h, &m64);
-                    ultra_put_hash(h, &u32_raw);
-                    added_ref.fetch_add(1, Ordering::Relaxed);
-                }
-            });
+        let Some(exif) = extract_exif_thumb(path) else {
+            continue;
+        };
+        let Ok(mut img) = image::load_from_memory(&exif) else {
+            continue;
+        };
+        let ori = crate::img::read_exif_orientation(path);
+        if ori != 1 {
+            img = crate::img::apply_orientation(img, ori);
         }
-    });
+        let ok_m = if has_m {
+            true
+        } else {
+            let m64 = dyn_to_rgb565_le(&img, MICRO_DIM as u32);
+            micro_put_hash(h, &m64)
+        };
+        let ok_u = if has_u {
+            true
+        } else {
+            let u32_raw = dyn_to_rgb565_le(&img, ULTRA_DIM as u32);
+            ultra_put_hash(h, &u32_raw)
+        };
+        if ok_m && ok_u {
+            added += 1;
+        }
+    }
     thumb_flush();
-    added.load(Ordering::Relaxed)
+    added
 }
 
 #[cfg(test)]

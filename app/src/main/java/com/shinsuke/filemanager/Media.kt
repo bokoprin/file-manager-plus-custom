@@ -13,6 +13,11 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import java.io.File
 
+data class ThumbIdentity(
+    val key: String,
+    val hash: Long
+)
+
 data class MediaRow(
     val id: Long,
     val name: String,
@@ -21,12 +26,11 @@ data class MediaRow(
     val mime: String?,
     val path: String? = null
 ) {
+    @Volatile
     @Transient
-    var cachedThumbKey: String? = null
+    var cachedThumbIdentity: ThumbIdentity? = null
 
-    @Transient
-    var cachedThumbHash: Long = 0L
-
+    @Volatile
     @Transient
     var cachedUri: Uri? = null
 

@@ -319,7 +319,7 @@ class FastScrollerView @JvmOverloads constructor(
                 showTemporarily()
                 scrollFromY(y, immediate = true)
                 removeCallbacks(dragIdleRunnable)
-                postDelayed(dragIdleRunnable, 120)
+                postDelayed(dragIdleRunnable, 90)
                 invalidate()
                 return true
             }
@@ -327,7 +327,7 @@ class FastScrollerView @JvmOverloads constructor(
                 if (!dragging) return false
                 scrollFromY(y, immediate = false)
                 removeCallbacks(dragIdleRunnable)
-                postDelayed(dragIdleRunnable, 120)
+                postDelayed(dragIdleRunnable, 90)
                 invalidate()
                 return true
             }

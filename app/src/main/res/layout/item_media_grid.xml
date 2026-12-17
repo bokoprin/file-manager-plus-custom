@@ -44,6 +44,6 @@
             android:paddingVertical="2dp"
             android:paddingHorizontal="2dp"
             android:textColor="@color/text_main"
-            android:textSize="11sp" />
+            android:textSize="13sp" />
     </LinearLayout>
 </FrameLayout>

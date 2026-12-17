@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.AttributeSet
+import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -167,7 +168,15 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private val padH = 2f * density
     private val cellGap = 1f * density
-    private val labelH = 24f * density
+
+    private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ContextCompat.getColor(context, R.color.text_main)
+        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 14f, resources.displayMetrics)
+        textAlign = Paint.Align.CENTER
+    }
+    private val labelMetrics = Paint.FontMetrics().also { labelPaint.getFontMetrics(it) }
+    private val labelH = maxOf(32f * density, labelMetrics.bottom - labelMetrics.top + 6f * density)
+    private val labelBaselineOffset = labelH * 0.5f - (labelMetrics.ascent + labelMetrics.descent) * 0.5f
 
     private var entries: List<GridEntry> = emptyList()
     private var mode: Int = MediaBrowserActivity.M_IMAGES
@@ -183,7 +192,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private var scrollYPos = 0f
     private var scrollDir = 0
     private val scroller = OverScroller(context)
-    private var highSpeed = false
+    @Volatile private var highSpeed = false
     private var isPinching = false
     private var wasMultiTouch = false
     private var pinchScale = 1f
@@ -237,112 +246,120 @@ class VirtualMediaGridView @JvmOverloads constructor(
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = ContextCompat.getColor(context, R.color.text_main)
-        textSize = 12f * density
-        textAlign = Paint.Align.CENTER
-    }
     private val needTier0Buf = ArrayList<Long>(512)
     private val needTier1Buf = ArrayList<Long>(512)
     private val needDecodeBuf = ArrayList<MediaRow>(64)
 
-    private val loaderThread = Thread({
+    private var loaderThread: Thread? = null
+
+    private fun startLoaderIfNeeded() {
+        val cur = loaderThread
+        if (cur != null && cur.isAlive && !destroyed.get()) return
+        destroyed.set(false)
         val appCtx = context.applicationContext
-        while (!destroyed.get()) {
-            try {
-                wakeSem.acquire()
-                wakeSem.drainPermits()
-            } catch (_: InterruptedException) {
-                break
-            }
-            if (destroyed.get()) break
-            val w = windowRef.get() ?: continue
-            val snapshot = entries
-            if (snapshot.isEmpty() || w.gen != dataGen.get()) continue
-
-            val padBefore = when {
-                w.dir < 0 -> (span * 8).coerceAtLeast(48)
-                w.dir > 0 -> (span * 2).coerceAtLeast(16)
-                else -> (span * 4).coerceAtLeast(32)
-            }
-            val padAfter = when {
-                w.dir > 0 -> (span * 8).coerceAtLeast(48)
-                w.dir < 0 -> (span * 2).coerceAtLeast(16)
-                else -> (span * 4).coerceAtLeast(32)
-            }
-            val from = (w.firstIdx - padBefore).coerceAtLeast(0)
-            val to = (w.lastIdx + padAfter).coerceAtMost(snapshot.size - 1)
-
-            needTier0Buf.clear()
-            for (i in from..to) {
-                if (w.gen != dataGen.get()) break
-                val item = snapshot[i] as? GridEntry.MediaItem ?: continue
-                val h = ThumbEngine.thumbHash(mode, item.row)
-                if (!tier0.contains(h) && !tier1.contains(h)) {
-                    needTier0Buf.add(h)
+        val t = Thread({
+            while (!destroyed.get()) {
+                try {
+                    wakeSem.acquire()
+                    wakeSem.drainPermits()
+                } catch (_: InterruptedException) {
+                    break
                 }
-            }
-            if (needTier0Buf.isNotEmpty() && w.gen == dataGen.get()) {
-                val hits = tier0.fillBatch(needTier0Buf)
-                if (hits > 0) postInvalidateOnAnimation()
-            }
+                if (destroyed.get()) break
+                val w = windowRef.get() ?: continue
+                val snapshot = entries
+                if (snapshot.isEmpty() || w.gen != dataGen.get()) continue
 
-            if (!w.highSpeed && w.gen == dataGen.get()) {
-                val visFrom = w.firstIdx.coerceAtLeast(0)
-                val visTo = (w.lastIdx + span * 2).coerceAtMost(snapshot.size - 1)
-                needTier1Buf.clear()
-                needDecodeBuf.clear()
-                for (i in visFrom..visTo) {
+                val padBefore = when {
+                    w.dir < 0 -> (span * 8).coerceAtLeast(48)
+                    w.dir > 0 -> (span * 2).coerceAtLeast(16)
+                    else -> (span * 4).coerceAtLeast(32)
+                }
+                val padAfter = when {
+                    w.dir > 0 -> (span * 8).coerceAtLeast(48)
+                    w.dir < 0 -> (span * 2).coerceAtLeast(16)
+                    else -> (span * 4).coerceAtLeast(32)
+                }
+                val from = (w.firstIdx - padBefore).coerceAtLeast(0)
+                val to = (w.lastIdx + padAfter).coerceAtMost(snapshot.size - 1)
+
+                needTier0Buf.clear()
+                for (i in from..to) {
                     if (w.gen != dataGen.get()) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
-                    if (!tier1.contains(h)) {
-                        needTier1Buf.add(h)
+                    if (!tier0.contains(h) && !tier1.contains(h)) {
+                        needTier0Buf.add(h)
                     }
                 }
-                if (needTier1Buf.isNotEmpty() && w.gen == dataGen.get()) {
-                    val hits = tier1.fillBatch(needTier1Buf)
+                if (needTier0Buf.isNotEmpty() && w.gen == dataGen.get()) {
+                    val hits = tier0.fillBatch(needTier0Buf)
                     if (hits > 0) postInvalidateOnAnimation()
                 }
-                for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
-                    if (w.gen != dataGen.get()) break
-                    val item = snapshot[i] as? GridEntry.MediaItem ?: continue
-                    val h = ThumbEngine.thumbHash(mode, item.row)
-                    if (!tier1.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
-                        needDecodeBuf.add(item.row)
-                        if (needDecodeBuf.size >= 64) break
-                    }
-                }
-                for (row in needDecodeBuf) {
-                    val h = ThumbEngine.thumbHash(mode, row)
-                    ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok ->
-                        inFlightDecodes.remove(h)
-                        if (!ok && !highSpeed) {
-                            failedHashes.add(h)
-                        }
-                        signalLoader()
-                    }
-                }
-                if (span < 5 && w.gen == dataGen.get()) {
-                    val hiTarget = if (span <= 2) 384 else 192
-                    val hiItems = ArrayList<ThumbPrefetchItem>()
-                    for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
+
+                if (!w.highSpeed && w.gen == dataGen.get()) {
+                    val visFrom = w.firstIdx.coerceAtLeast(0)
+                    val visTo = (w.lastIdx + span * 2).coerceAtMost(snapshot.size - 1)
+                    needTier1Buf.clear()
+                    needDecodeBuf.clear()
+                    for (i in visFrom..visTo) {
+                        if (w.gen != dataGen.get()) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
-                        val row = item.row
-                        val k = ThumbEngine.thumbKey(mode, row)
-                        if (ThumbEngine.getCached(k) == null) {
-                            val uri = row.cachedUri ?: (if (row.id >= 0) Media.uriFor(row.id, mode).also { row.cachedUri = it } else null)
-                            hiItems.add(ThumbPrefetchItem(k, mode, uri, row.path, hiTarget))
-                            if (hiItems.size >= 16) break
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier1.contains(h)) {
+                            needTier1Buf.add(h)
                         }
                     }
-                    if (hiItems.isNotEmpty()) ThumbEngine.prefetch(appCtx, hiItems)
+                    if (needTier1Buf.isNotEmpty() && w.gen == dataGen.get()) {
+                        val hits = tier1.fillBatch(needTier1Buf)
+                        if (hits > 0) postInvalidateOnAnimation()
+                    }
+                    for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
+                        if (w.gen != dataGen.get()) break
+                        val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier1.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
+                            needDecodeBuf.add(item.row)
+                            if (needDecodeBuf.size >= 64) break
+                        }
+                    }
+                    for (row in needDecodeBuf) {
+                        val h = ThumbEngine.thumbHash(mode, row)
+                        val genAtReq = w.gen
+                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok ->
+                            inFlightDecodes.remove(h)
+                            if (!ok && !highSpeed && dataGen.get() == genAtReq) {
+                                failedHashes.add(h)
+                            }
+                            signalLoader()
+                        }
+                    }
+                    if (span < 5 && w.gen == dataGen.get()) {
+                        val hiTarget = if (span <= 2) 384 else 192
+                        val hiItems = ArrayList<ThumbPrefetchItem>()
+                        for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
+                            val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                            val row = item.row
+                            val k = ThumbEngine.thumbKey(mode, row)
+                            if (ThumbEngine.getCachedAtLeast(k, hiTarget) == null) {
+                                val uri = row.cachedUri ?: (if (row.id >= 0) Media.uriFor(row.id, mode).also { row.cachedUri = it } else null)
+                                hiItems.add(ThumbPrefetchItem(k, mode, uri, row.path, hiTarget))
+                                if (hiItems.size >= 16) break
+                            }
+                        }
+                        if (hiItems.isNotEmpty()) ThumbEngine.prefetch(appCtx, hiItems)
+                    }
                 }
             }
+        }, "VirtualGridAtlas").apply {
+            isDaemon = true
+            start()
         }
-    }, "VirtualGridAtlas").apply {
-        isDaemon = true
-        start()
+        loaderThread = t
+    }
+
+    init {
+        startLoaderIfNeeded()
     }
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
@@ -678,7 +695,9 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     is GridEntry.MediaItem -> {
                         val row = entry.row
                         val h = ThumbEngine.thumbHash(mode, row)
-                        val l1Bmp = if (span < 5) ThumbEngine.getCached(ThumbEngine.thumbKey(mode, row)) else null
+                        val l1Bmp = if (span < 5) {
+                            ThumbEngine.getCachedAtLeast(ThumbEngine.thumbKey(mode, row), if (span <= 2) 384 else 192)
+                        } else null
                         if (l1Bmp != null && !l1Bmp.isRecycled) {
                             val side = minOf(l1Bmp.width, l1Bmp.height)
                             val sx = (l1Bmp.width - side) / 2
@@ -694,7 +713,8 @@ class VirtualMediaGridView @JvmOverloads constructor(
                         }
                         if (showFileNames) {
                             val label = TextUtils.ellipsize(row.name, labelPaint, maxTextW, TextUtils.TruncateAt.END)
-                            canvas.drawText(label, 0, label.length, (left + right) * 0.5f, thumbBottom + 15f * density, labelPaint)
+                            val baseline = thumbBottom + labelBaselineOffset
+                            canvas.drawText(label, 0, label.length, (left + right) * 0.5f, baseline, labelPaint)
                         }
                         if (selectedKeys.contains(row.selectionKey)) {
                             canvas.drawRect(dstRect, selectOverlayPaint)
@@ -711,11 +731,18 @@ class VirtualMediaGridView @JvmOverloads constructor(
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        startLoaderIfNeeded()
+        updateVisibleWindow()
+    }
+
     override fun onDetachedFromWindow() {
         setHighSpeedMode(false)
         destroyed.set(true)
         wakeSem.release()
-        loaderThread.interrupt()
+        loaderThread?.interrupt()
+        loaderThread = null
         tier0.clear()
         tier1.clear()
         super.onDetachedFromWindow()

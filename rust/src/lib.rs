@@ -340,6 +340,20 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_ultraPutHash<'a>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_ultraHasHash<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>, hash: jlong,
+) -> jboolean {
+    thumb::ultra_has_hash(hash as u64) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbCacheFlags<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>, hash: jlong,
+) -> jint {
+    thumb::thumb_cache_flags(hash as u64) as jint
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_microPutHash<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, hash: jlong, data: JByteArray<'a>,
 ) -> jboolean {
@@ -365,11 +379,26 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbSetWarmPaused<'
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmGeneration<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>,
+) -> jlong {
+    thumb::thumb_warm_generation() as jlong
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmExifBatch<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, items: JString<'a>,
 ) -> jint {
     let s = to_str(&mut env, items);
     thumb::thumb_warm_exif_batch(&s)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmExifBatchGen<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, items: JString<'a>, expected_gen: jlong,
+) -> jint {
+    let s = to_str(&mut env, items);
+    thumb::thumb_warm_exif_batch_gen(&s, expected_gen as u64)
 }
 
 #[no_mangle]

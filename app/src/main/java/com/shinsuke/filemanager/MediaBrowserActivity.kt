@@ -482,7 +482,36 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private val gles3Supported: Boolean by lazy {
         val am = getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager
-        (am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x30000
+        if ((am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) < 0x30000) return@lazy false
+        probeGles3Context()
+    }
+
+    private fun probeGles3Context(): Boolean {
+        val egl = javax.microedition.khronos.egl.EGLContext.getEGL() as? javax.microedition.khronos.egl.EGL10
+            ?: return false
+        val dpy = egl.eglGetDisplay(javax.microedition.khronos.egl.EGL10.EGL_DEFAULT_DISPLAY)
+        if (dpy === javax.microedition.khronos.egl.EGL10.EGL_NO_DISPLAY) return false
+        val ver = IntArray(2)
+        if (!egl.eglInitialize(dpy, ver)) return false
+        return try {
+            val cfgAttr = intArrayOf(
+                javax.microedition.khronos.egl.EGL10.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
+                javax.microedition.khronos.egl.EGL10.EGL_SURFACE_TYPE, javax.microedition.khronos.egl.EGL10.EGL_WINDOW_BIT,
+                javax.microedition.khronos.egl.EGL10.EGL_NONE
+            )
+            val configs = arrayOfNulls<javax.microedition.khronos.egl.EGLConfig>(1)
+            val num = IntArray(1)
+            if (!egl.eglChooseConfig(dpy, cfgAttr, configs, 1, num) || num[0] <= 0 || configs[0] == null) {
+                return false
+            }
+            val ctxAttr = intArrayOf(0x3098, 3, javax.microedition.khronos.egl.EGL10.EGL_NONE)
+            val ctx = egl.eglCreateContext(dpy, configs[0], javax.microedition.khronos.egl.EGL10.EGL_NO_CONTEXT, ctxAttr)
+            val ok = ctx != null && ctx !== javax.microedition.khronos.egl.EGL10.EGL_NO_CONTEXT
+            if (ok) egl.eglDestroyContext(dpy, ctx)
+            ok
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun ensureGlGrid(): GlMediaGridView {
