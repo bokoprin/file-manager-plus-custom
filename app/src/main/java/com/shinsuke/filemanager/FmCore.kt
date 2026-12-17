@@ -14,6 +14,7 @@ object FmCore {
     external fun listDir(path: String, showHidden: Boolean): String
     external fun walkStat(path: String): String
     external fun copyMove(paths: String, dst: String, move: Boolean): Boolean
+    external fun copyMoveWithMode(paths: String, dst: String, move: Boolean, conflictMode: Int): Boolean
     external fun rename(a: String, b: String): Boolean
     external fun mkdir(p: String): Boolean
     external fun deletePaths(paths: String): Boolean
@@ -48,8 +49,8 @@ object FmCore {
         outHitMask: ByteArray
     ): Int
     external fun microGetIntoBitmap(hash: Long, dstBitmap: Bitmap): Boolean
-    external fun ultraPutHash(hash: Long, data: ByteArray)
-    external fun microPutHash(hash: Long, data: ByteArray)
+    external fun ultraPutHash(hash: Long, data: ByteArray): Boolean
+    external fun microPutHash(hash: Long, data: ByteArray): Boolean
     external fun thumbFlush()
     external fun thumbSetWarmPaused(paused: Boolean)
     external fun thumbWarmExifBatch(items: String): Int

@@ -8,6 +8,16 @@ object FileOps {
 
     fun trashDir(): File = File(Util.extRoot, ".fm_trash")
 
+    suspend fun copyWithMode(files: List<File>, dstDir: File, conflictMode: Int): Boolean =
+        withContext(Dispatchers.IO) {
+            FmCore.copyMoveWithMode(FmCore.join(files), dstDir.absolutePath, false, conflictMode)
+        }
+
+    suspend fun moveWithMode(files: List<File>, dstDir: File, conflictMode: Int): Boolean =
+        withContext(Dispatchers.IO) {
+            FmCore.copyMoveWithMode(FmCore.join(files), dstDir.absolutePath, true, conflictMode)
+        }
+
     suspend fun copy(files: List<File>, dstDir: File, onProgress: (Int, Int) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
             onProgress(1, 1)

@@ -3,7 +3,7 @@ use std::io::Read;
 
 use crate::enc::S1;
 
-fn read_exif_orientation(path: &str) -> u16 {
+pub(crate) fn read_exif_orientation(path: &str) -> u16 {
     let mut f = match fs::File::open(path) {
         Ok(f) => f,
         Err(_) => return 1,
@@ -82,7 +82,7 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
-fn apply_orientation(img: image::DynamicImage, ori: u16) -> image::DynamicImage {
+pub(crate) fn apply_orientation(img: image::DynamicImage, ori: u16) -> image::DynamicImage {
     match ori {
         2 => img.fliph(),
         3 => img.rotate180(),

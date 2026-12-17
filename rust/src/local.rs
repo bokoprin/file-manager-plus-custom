@@ -101,6 +101,10 @@ fn walk_rec(p: &Path, bytes: &mut u64, count: &mut u64) {
 }
 
 pub fn copy_move(paths_sep: &str, dst: &str, move_: bool) -> bool {
+    copy_move_opts(paths_sep, dst, move_, 0)
+}
+
+pub fn copy_move_opts(paths_sep: &str, dst: &str, move_: bool, conflict_mode: i32) -> bool {
     let dst = PathBuf::from(dst);
     if !dst.exists() && fs::create_dir_all(&dst).is_err() {
         return false;
@@ -126,24 +130,56 @@ pub fn copy_move(paths_sep: &str, dst: &str, move_: bool) -> bool {
             }
         }
         let target = dst.join(fname);
-        if !do_copy_move(&src, &target, move_) {
+        if !do_copy_move(&src, &target, move_, conflict_mode) {
             ok = false;
         }
     }
     ok
 }
 
-fn do_copy_move(src: &Path, dst: &Path, move_: bool) -> bool {
+fn unique_path(dst: &Path) -> PathBuf {
+    if fs::symlink_metadata(dst).is_err() {
+        return dst.to_path_buf();
+    }
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dst.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = dst.extension().and_then(|e| e.to_str());
+    for i in 1..10_000 {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({i}).{e}"),
+            _ => format!("{stem} ({i})"),
+        };
+        let p = parent.join(candidate_name);
+        if fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+    }
+    parent.join(format!("{stem}_{}", std::process::id()))
+}
+
+fn do_copy_move(src: &Path, dst: &Path, move_: bool, conflict_mode: i32) -> bool {
     if src == dst {
         return false;
     }
-    if move_ && fs::rename(src, dst).is_ok() {
+    let dst_exists = fs::symlink_metadata(dst).is_ok();
+    let final_dst = if dst_exists {
+        match conflict_mode {
+            1 => dst.to_path_buf(), // overwrite
+            2 => return true,       // skip without deleting src
+            _ => unique_path(dst),  // auto-rename (safe default)
+        }
+    } else {
+        dst.to_path_buf()
+    };
+
+    if move_ && fs::symlink_metadata(&final_dst).is_err() && fs::rename(src, &final_dst).is_ok() {
         return true;
     }
-    if !copy_rec(src, dst) {
+    let mut skipped_any = false;
+    if !copy_rec(src, &final_dst, conflict_mode, &mut skipped_any) {
         return false;
     }
-    if move_ {
+    if move_ && !skipped_any {
         let is_dir = fs::symlink_metadata(src).map(|m| m.is_dir()).unwrap_or(false);
         if is_dir {
             fs::remove_dir_all(src).is_ok()
@@ -155,7 +191,28 @@ fn do_copy_move(src: &Path, dst: &Path, move_: bool) -> bool {
     }
 }
 
-fn copy_rec(src: &Path, dst: &Path) -> bool {
+fn copy_file_atomic(src: &Path, dst: &Path) -> bool {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".fm_tmp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if fs::copy(src, &tmp).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn copy_rec(src: &Path, dst: &Path, conflict_mode: i32, skipped_any: &mut bool) -> bool {
     let meta = match fs::symlink_metadata(src) {
         Ok(m) => m,
         Err(_) => return false,
@@ -167,16 +224,33 @@ fn copy_rec(src: &Path, dst: &Path) -> bool {
         if fs::create_dir_all(dst).is_err() {
             return false;
         }
-        if let Ok(rd) = fs::read_dir(src) {
-            for e in rd.flatten() {
-                if !copy_rec(&e.path(), &dst.join(e.file_name())) {
-                    return false;
-                }
+        let rd = match fs::read_dir(src) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        for entry in rd {
+            let Ok(e) = entry else {
+                return false;
+            };
+            if !copy_rec(&e.path(), &dst.join(e.file_name()), conflict_mode, skipped_any) {
+                return false;
             }
         }
         true
     } else {
-        fs::copy(src, dst).is_ok()
+        let final_dst = if fs::symlink_metadata(dst).is_ok() {
+            match conflict_mode {
+                1 => dst.to_path_buf(),
+                2 => {
+                    *skipped_any = true;
+                    return true;
+                }
+                _ => unique_path(dst),
+            }
+        } else {
+            dst.to_path_buf()
+        };
+        copy_file_atomic(src, &final_dst)
     }
 }
 
@@ -445,7 +519,7 @@ pub fn trash_move(paths_sep: &str) -> bool {
         let is_dir = fs::symlink_metadata(&src).map(|m| m.is_dir()).unwrap_or(false);
         let uniq = unique_name(&td, &name);
         let target = td.join(&uniq);
-        if fs::rename(&src, &target).is_ok() || do_copy_move(&src, &target, true) {
+        if fs::rename(&src, &target).is_ok() || do_copy_move(&src, &target, true, 0) {
             meta.push((uniq, src.to_string_lossy().to_string(), is_dir));
         } else {
             ok = false;
@@ -512,7 +586,7 @@ pub fn trash_restore(name: &str) -> bool {
         meta.remove(idx);
         write_meta(&meta);
         true
-    } else if do_copy_move(&src, Path::new(&orig), true) {
+    } else if do_copy_move(&src, Path::new(&orig), true, 0) {
         meta.remove(idx);
         write_meta(&meta);
         true

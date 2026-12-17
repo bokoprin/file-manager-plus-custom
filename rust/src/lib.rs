@@ -92,6 +92,15 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_copyMove<'a>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_copyMoveWithMode<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, paths: JString<'a>, dst: JString<'a>, mv: jboolean, conflict_mode: jint,
+) -> jboolean {
+    let p = to_str(&mut env, paths);
+    let d = to_str(&mut env, dst);
+    local::copy_move_opts(&p, &d, mv != 0, conflict_mode) as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_rename<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, a: JString<'a>, b: JString<'a>,
 ) -> jboolean {
@@ -322,18 +331,22 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbCacheClear<'a>(
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_ultraPutHash<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, hash: jlong, data: JByteArray<'a>,
-) {
+) -> jboolean {
     if let Ok(bytes) = env.convert_byte_array(&data) {
-        thumb::ultra_put_hash(hash as u64, &bytes);
+        thumb::ultra_put_hash(hash as u64, &bytes) as jboolean
+    } else {
+        0
     }
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_microPutHash<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, hash: jlong, data: JByteArray<'a>,
-) {
+) -> jboolean {
     if let Ok(bytes) = env.convert_byte_array(&data) {
-        thumb::micro_put_hash(hash as u64, &bytes);
+        thumb::micro_put_hash(hash as u64, &bytes) as jboolean
+    } else {
+        0
     }
 }
 

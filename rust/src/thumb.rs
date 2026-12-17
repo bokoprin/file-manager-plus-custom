@@ -16,8 +16,9 @@ pub const MICRO_BYTES: usize = MICRO_DIM * MICRO_DIM * 2; // 8,192 bytes (64x64 
 const MICRO_SLOTS_PER_SEG: usize = 2048; // 16 MB per segment
 
 const MAX_SEGS: usize = 64;
-const INDEX_CAP: usize = 1 << 17; // 131,072 entries
+const INDEX_CAP: usize = 1 << 19; // 524,288 entries
 const INDEX_MASK: usize = INDEX_CAP - 1;
+const MAX_INDEX_ITEMS: usize = (INDEX_CAP * 3) / 4; // 75% load factor cap
 const IDX_FLUSH_BATCH: usize = 32;
 
 struct ThumbPack {
@@ -97,6 +98,11 @@ impl FlatIndex {
             pos = (pos + 1) & INDEX_MASK;
         }
         false
+    }
+
+    #[inline]
+    fn contains(&self, h: u64) -> bool {
+        self.get(h).is_some()
     }
 }
 
@@ -321,24 +327,35 @@ impl SegmentedMmapPack {
         Some(seg.slot_slice(slot_idx, self.item_bytes))
     }
 
-    fn put_hash(&self, h: u64, data: &[u8]) {
+    fn put_hash(&self, h: u64, data: &[u8]) -> bool {
         if data.len() != self.item_bytes {
-            return;
+            return false;
         }
-        if self.index.get(h).is_some() {
-            return;
+        if self.index.contains(h) {
+            return true;
         }
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if self.index.get(h).is_some() || w.next_seg >= MAX_SEGS {
-            return;
+        if self.index.contains(h) {
+            return true;
+        }
+        if w.next_seg >= MAX_SEGS || w.used_slots >= MAX_INDEX_ITEMS {
+            return false;
         }
         let seg_id = w.next_seg;
         let slot_idx = w.next_slot;
         let seg_bytes = self.item_bytes * self.slots_per_seg;
-        let seg = self.segments[seg_id].get_or_init(|| {
+        if self.segments[seg_id].get().is_none() {
             let p = Self::seg_path(&self.dir, self.prefix, seg_id);
-            MmapSegment::open(&p, seg_bytes).expect("open mmap segment")
-        });
+            match MmapSegment::open(&p, seg_bytes) {
+                Ok(seg) => {
+                    let _ = self.segments[seg_id].set(seg);
+                }
+                Err(_) => return false,
+            }
+        }
+        let Some(seg) = self.segments[seg_id].get() else {
+            return false;
+        };
         seg.write_slot(slot_idx, self.item_bytes, data);
         if self.index.insert(h, seg_id, slot_idx) {
             w.used_slots += 1;
@@ -356,15 +373,16 @@ impl SegmentedMmapPack {
             w.next_slot = 0;
             w.next_seg += 1;
         }
+        true
     }
 
     fn flush_writer(w: &mut SegWriter) {
         if !w.pending_idx.is_empty() {
             if w.idx_writer.write_all(&w.pending_idx).is_ok() {
                 let _ = w.idx_writer.flush();
+                w.pending_idx.clear();
+                w.pending_count = 0;
             }
-            w.pending_idx.clear();
-            w.pending_count = 0;
         }
     }
 
@@ -581,16 +599,12 @@ pub fn micro_put(key: &str, data: &[u8]) {
     micro_put_hash(fnv1a64(key), data);
 }
 
-pub fn ultra_put_hash(hash: u64, data: &[u8]) {
-    if let Some(up) = current_ultra() {
-        up.put_hash(hash, data);
-    }
+pub fn ultra_put_hash(hash: u64, data: &[u8]) -> bool {
+    current_ultra().map(|up| up.put_hash(hash, data)).unwrap_or(false)
 }
 
-pub fn micro_put_hash(hash: u64, data: &[u8]) {
-    if let Some(mp) = current_micro() {
-        mp.put_hash(hash, data);
-    }
+pub fn micro_put_hash(hash: u64, data: &[u8]) -> bool {
+    current_micro().map(|mp| mp.put_hash(hash, data)).unwrap_or(false)
 }
 
 pub fn thumb_flush() {
@@ -800,6 +814,7 @@ pub fn thumb_put(key: &str, data: &[u8]) {
     if w.pack_writer.write_all(data).is_err() {
         return;
     }
+    w.pack_size = off + data.len() as u64;
     let mut rec = [0u8; 20];
     rec[0..8].copy_from_slice(&h.to_le_bytes());
     rec[8..16].copy_from_slice(&off.to_le_bytes());
@@ -807,7 +822,6 @@ pub fn thumb_put(key: &str, data: &[u8]) {
     if w.idx_writer.write_all(&rec).is_err() {
         return;
     }
-    w.pack_size = off + data.len() as u64;
     tp.index
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -877,7 +891,7 @@ fn parse_ifd1_thumb(tiff: &[u8]) -> Option<Vec<u8>> {
     };
     let ifd0 = r32(4)? as usize;
     let ifd0_cnt = r16(ifd0)? as usize;
-    let next_ifd_off = ifd0 + 2 + ifd0_cnt * 12;
+    let next_ifd_off = ifd0.checked_add(2)?.checked_add(ifd0_cnt.checked_mul(12)?)?;
     let ifd1 = r32(next_ifd_off)? as usize;
     if ifd1 == 0 {
         return None;
@@ -886,20 +900,21 @@ fn parse_ifd1_thumb(tiff: &[u8]) -> Option<Vec<u8>> {
     let mut thumb_off: Option<usize> = None;
     let mut thumb_len: Option<usize> = None;
     for idx in 0..ifd1_cnt {
-        let entry = ifd1 + 2 + idx * 12;
+        let entry = ifd1.checked_add(2)?.checked_add(idx.checked_mul(12)?)?;
         let tag = r16(entry)?;
         if tag == 0x0201 {
-            thumb_off = Some(r32(entry + 8)? as usize);
+            thumb_off = Some(r32(entry.checked_add(8)?)? as usize);
         } else if tag == 0x0202 {
-            thumb_len = Some(r32(entry + 8)? as usize);
+            thumb_len = Some(r32(entry.checked_add(8)?)? as usize);
         }
     }
     let off = thumb_off?;
     let len = thumb_len?;
-    if len < 64 || off + len > tiff.len() {
+    let end = off.checked_add(len)?;
+    if len < 64 || end > tiff.len() {
         return None;
     }
-    let slice = &tiff[off..off + len];
+    let slice = &tiff[off..end];
     if slice[0] == 0xFF && slice[1] == 0xD8 {
         Some(slice.to_vec())
     } else {
@@ -1028,9 +1043,13 @@ pub fn thumb_warm_exif_batch(items: &str) -> i32 {
                     let Some(exif) = extract_exif_thumb(path) else {
                         continue;
                     };
-                    let Ok(img) = image::load_from_memory(&exif) else {
+                    let Ok(mut img) = image::load_from_memory(&exif) else {
                         continue;
                     };
+                    let ori = crate::img::read_exif_orientation(path);
+                    if ori != 1 {
+                        img = crate::img::apply_orientation(img, ori);
+                    }
                     let m64 = dyn_to_rgb565_le(&img, MICRO_DIM as u32);
                     let u32_raw = dyn_to_rgb565_le(&img, ULTRA_DIM as u32);
                     micro_put_hash(h, &m64);
