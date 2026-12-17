@@ -27,6 +27,7 @@ object FmCore {
     external fun decodeImage(path: String, maxDim: Int): ByteArray?
     external fun imageInfo(path: String): String
     external fun thumbInit(cacheDir: String)
+    external fun thumbHas(key: String): Boolean
     external fun thumbGet(key: String): ByteArray?
     external fun thumbPut(key: String, data: ByteArray)
     external fun extractExifThumb(path: String): ByteArray?

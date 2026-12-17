@@ -190,6 +190,14 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbInit<'a>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbHas<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, key: JString<'a>,
+) -> jboolean {
+    let k = to_str(&mut env, key);
+    thumb::thumb_has(&k) as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbGet<'a>(
     mut env: JNIEnv<'a>, _: JClass<'a>, key: JString<'a>,
 ) -> jbyteArray {
