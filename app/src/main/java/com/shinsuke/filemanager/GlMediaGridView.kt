@@ -46,10 +46,22 @@ class GlMediaGridView @JvmOverloads constructor(
         val epoch: Int
     )
 
-    private class LayerPool(private val capacity: Int) {
-        private val slotToHash = LongArray(capacity)
+    private class LayerPool(private var capacity: Int) {
+        private var slotToHash = LongArray(capacity)
         private val hashToLayer = ConcurrentHashMap<Long, Int>(capacity)
         private var cursor = 0
+
+        @Synchronized
+        fun setCapacity(newCap: Int) {
+            capacity = newCap.coerceAtLeast(1)
+            if (slotToHash.size != capacity) {
+                slotToHash = LongArray(capacity)
+            } else {
+                slotToHash.fill(0L)
+            }
+            hashToLayer.clear()
+            cursor = 0
+        }
 
         @Synchronized
         fun clear() {
@@ -124,6 +136,8 @@ class GlMediaGridView @JvmOverloads constructor(
     var onItemLongClick: ((MediaRow) -> Unit)? = null
     var onPinchSpanDelta: ((Int) -> Unit)? = null
     var onScrollChanged: (() -> Unit)? = null
+    var onGlInitFailed: (() -> Unit)? = null
+    @Volatile private var rendererAttached = false
 
     @Volatile private var scrollYPos = 0f
     private var scrollDir = 0
@@ -236,7 +250,6 @@ class GlMediaGridView @JvmOverloads constructor(
         }
     }, "GlGridLoader").apply {
         isDaemon = true
-        start()
     }
 
     private fun enqueueMmapBatches(
@@ -273,7 +286,7 @@ class GlMediaGridView @JvmOverloads constructor(
                 }
             }
             uploadQueue.offer(UploadJob(tileDim, assignedLayers, bHashes, bMask, count, buf, epoch))
-            requestRender()
+            if (rendererAttached) requestRender()
             idx += count
         }
     }
@@ -382,6 +395,14 @@ class GlMediaGridView @JvmOverloads constructor(
             GLES30.glDeleteShader(vs)
             GLES30.glDeleteShader(fs)
 
+            val linkStatus = IntArray(1)
+            GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, linkStatus, 0)
+            if (program == 0 || linkStatus[0] == 0) {
+                program = 0
+                post { onGlInitFailed?.invoke() }
+                return
+            }
+
             uViewportLoc = GLES30.glGetUniformLocation(program, "uViewport")
             uScrollYLoc = GLES30.glGetUniformLocation(program, "uScrollY")
             uTexUltraLoc = GLES30.glGetUniformLocation(program, "uTexUltra")
@@ -421,13 +442,26 @@ class GlMediaGridView @JvmOverloads constructor(
             GLES30.glVertexAttribDivisor(3, 1)
             GLES30.glBindVertexArray(0)
 
+            val maxArr = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_ARRAY_TEXTURE_LAYERS, maxArr, 0)
+            val gpuMaxLayers = if (maxArr[0] > 0) maxArr[0] else 256
+            val uLayers = ULTRA_LAYERS.coerceAtMost(gpuMaxLayers)
+            val mLayers = MICRO_LAYERS.coerceAtMost(gpuMaxLayers)
+            tier0Layers.setCapacity(uLayers)
+            tier1Layers.setCapacity(mLayers)
+
             val texs = IntArray(2)
             GLES30.glGenTextures(2, texs, 0)
             texUltra = texs[0]
             texMicro = texs[1]
 
-            initTexArray(texUltra, ULTRA_DIM, ULTRA_LAYERS)
-            initTexArray(texMicro, MICRO_DIM, MICRO_LAYERS)
+            initTexArray(texUltra, ULTRA_DIM, uLayers)
+            initTexArray(texMicro, MICRO_DIM, mLayers)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                program = 0
+                post { onGlInitFailed?.invoke() }
+                return
+            }
             updateVisibleWindow()
         }
 
@@ -454,6 +488,10 @@ class GlMediaGridView @JvmOverloads constructor(
         }
 
         override fun onDrawFrame(gl: GL10?) {
+            if (program == 0) {
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                return
+            }
             val curEpoch = glEpoch.get()
             var uploadedTiles = 0
             while (uploadedTiles < 64) {
@@ -466,8 +504,8 @@ class GlMediaGridView @JvmOverloads constructor(
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, texId)
                     for (i in 0 until job.count) {
                         if (job.hitMask[i].toInt() == 0) continue
-                        job.buf.position(i * itemBytes)
                         job.buf.limit((i + 1) * itemBytes)
+                        job.buf.position(i * itemBytes)
                         GLES30.glTexSubImage3D(
                             GLES30.GL_TEXTURE_2D_ARRAY,
                             0,
@@ -644,6 +682,8 @@ class GlMediaGridView @JvmOverloads constructor(
         preserveEGLContextOnPause = true
         setRenderer(renderer)
         renderMode = RENDERMODE_WHEN_DIRTY
+        rendererAttached = true
+        loaderThread.start()
     }
 
     fun setData(newEntries: List<GridEntry>, newMode: Int, newSpan: Int, newSelectedKeys: Set<String>) {
