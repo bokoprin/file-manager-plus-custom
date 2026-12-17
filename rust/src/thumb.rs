@@ -394,6 +394,11 @@ static PACK: OnceLock<Mutex<Option<Arc<ThumbPack>>>> = OnceLock::new();
 static ULTRA_PACK: OnceLock<RwLock<Option<Arc<SegmentedMmapPack>>>> = OnceLock::new();
 static MICRO_PACK: OnceLock<RwLock<Option<Arc<SegmentedMmapPack>>>> = OnceLock::new();
 static WARM_CANCEL: AtomicBool = AtomicBool::new(false);
+static WARM_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn thumb_set_warm_paused(paused: bool) {
+    WARM_PAUSED.store(paused, Ordering::Relaxed);
+}
 
 fn cache_dir_slot() -> &'static Mutex<Option<PathBuf>> {
     CACHE_DIR.get_or_init(|| Mutex::new(None))
@@ -669,6 +674,45 @@ pub fn fill_atlas_bytes(
     hits
 }
 
+pub fn fill_direct_buffer_bytes(
+    tile_dim: usize,
+    hashes: &[u64],
+    dst_buf: &mut [u8],
+    out_hit_mask: &mut [u8],
+) -> i32 {
+    if tile_dim != ULTRA_DIM && tile_dim != MICRO_DIM {
+        return 0;
+    }
+    let item_bytes = tile_dim * tile_dim * 2;
+    let pack = if tile_dim == ULTRA_DIM {
+        current_ultra()
+    } else {
+        current_micro()
+    };
+    let n = hashes
+        .len()
+        .min(out_hit_mask.len())
+        .min(dst_buf.len() / item_bytes);
+    let Some(pack) = pack else {
+        for m in out_hit_mask.iter_mut().take(n) {
+            *m = 0;
+        }
+        return 0;
+    };
+    let mut hits = 0i32;
+    for i in 0..n {
+        let Some(src) = pack.get_slice(hashes[i]) else {
+            out_hit_mask[i] = 0;
+            continue;
+        };
+        let d_off = i * item_bytes;
+        dst_buf[d_off..d_off + item_bytes].copy_from_slice(src);
+        out_hit_mask[i] = 1;
+        hits += 1;
+    }
+    hits
+}
+
 const CACHE_FILES: [&str; 4] = [
     "thumb_pack_v2.bin",
     "thumb_idx_v2.bin",
@@ -918,6 +962,80 @@ pub fn thumb_warm_batch(items_sep: &str, max_dim: u32) -> i32 {
     added.load(Ordering::Relaxed)
 }
 
+fn dyn_to_rgb565_le(img: &image::DynamicImage, dim: u32) -> Vec<u8> {
+    let resized = img.resize_exact(dim, dim, image::imageops::FilterType::Triangle);
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::with_capacity((dim * dim * 2) as usize);
+    for px in rgb.pixels() {
+        let r = (px[0] as u16) >> 3;
+        let g = (px[1] as u16) >> 2;
+        let b = (px[2] as u16) >> 3;
+        let v = (r << 11) | (g << 5) | b;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub fn thumb_warm_exif_batch(items: &str) -> i32 {
+    WARM_CANCEL.store(false, Ordering::Relaxed);
+    let mut todo: Vec<(u64, &str)> = Vec::new();
+    let mp = current_micro();
+    for entry in items.split(S2) {
+        if entry.is_empty() {
+            continue;
+        }
+        let mut it = entry.splitn(2, S1);
+        let Some(h_str) = it.next() else { continue };
+        let Some(path) = it.next() else { continue };
+        let Ok(h_i64) = h_str.parse::<i64>() else {
+            continue;
+        };
+        let h = h_i64 as u64;
+        if let Some(ref p) = mp {
+            if p.index.get(h).is_some() {
+                continue;
+            }
+        }
+        todo.push((h, path));
+    }
+    if todo.is_empty() {
+        return 0;
+    }
+    let n_threads = 4usize.min(todo.len());
+    let chunk_size = (todo.len() + n_threads - 1) / n_threads;
+    let added = std::sync::atomic::AtomicI32::new(0);
+    std::thread::scope(|s| {
+        for chunk in todo.chunks(chunk_size) {
+            let added_ref = &added;
+            s.spawn(move || {
+                for &(h, path) in chunk {
+                    while WARM_PAUSED.load(Ordering::Relaxed)
+                        && !WARM_CANCEL.load(Ordering::Relaxed)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    }
+                    if WARM_CANCEL.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(exif) = extract_exif_thumb(path) else {
+                        continue;
+                    };
+                    let Ok(img) = image::load_from_memory(&exif) else {
+                        continue;
+                    };
+                    let m64 = dyn_to_rgb565_le(&img, MICRO_DIM as u32);
+                    let u32_raw = dyn_to_rgb565_le(&img, ULTRA_DIM as u32);
+                    micro_put_hash(h, &m64);
+                    ultra_put_hash(h, &u32_raw);
+                    added_ref.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    thumb_flush();
+    added.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,6 +1163,30 @@ mod tests {
 
         assert!(thumb_cache_clear());
         assert_eq!(thumb_cache_bytes(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_buffer_and_exif_warm_test() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_dir("direct");
+        thumb_init(&root.to_string_lossy());
+        thumb_set_warm_paused(false);
+
+        let u_raw = vec![0x55u8; ULTRA_BYTES];
+        let h1 = fnv1a64("d1");
+        let h2 = fnv1a64("d2");
+        ultra_put_hash(h1, &u_raw);
+        thumb_flush();
+
+        let mut dbuf = vec![0u8; ULTRA_BYTES * 2];
+        let mut mask = [0u8; 2];
+        let hits = fill_direct_buffer_bytes(ULTRA_DIM, &[h1, h2], &mut dbuf, &mut mask);
+        assert_eq!(hits, 1);
+        assert_eq!(mask, [1, 0]);
+        assert_eq!(&dbuf[0..ULTRA_BYTES], &u_raw[..]);
+
+        assert!(thumb_cache_clear());
         let _ = fs::remove_dir_all(&root);
     }
 }

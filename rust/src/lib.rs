@@ -5,7 +5,7 @@ mod net;
 mod remote;
 mod thumb;
 
-use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JString};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JIntArray, JLongArray, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 
@@ -342,6 +342,58 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbFlush<'a>(
     _env: JNIEnv<'a>, _: JClass<'a>,
 ) {
     thumb::thumb_flush();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbSetWarmPaused<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>, paused: jboolean,
+) {
+    thumb::thumb_set_warm_paused(paused != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmExifBatch<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, items: JString<'a>,
+) -> jint {
+    let s = to_str(&mut env, items);
+    thumb::thumb_warm_exif_batch(&s)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_fillDirectBufferFromMmap<'a>(
+    env: JNIEnv<'a>,
+    _: JClass<'a>,
+    hashes: JLongArray<'a>,
+    tile_dim: jint,
+    direct_buf: JByteBuffer<'a>,
+    out_hit_mask: JByteArray<'a>,
+) -> jint {
+    let n_h = env.get_array_length(&hashes).unwrap_or(0).max(0) as usize;
+    let n_m = env.get_array_length(&out_hit_mask).unwrap_or(0).max(0) as usize;
+    let n = n_h.min(n_m);
+    if n == 0 || (tile_dim != 32 && tile_dim != 64) {
+        return 0;
+    }
+    let mut h_buf = vec![0i64; n];
+    if env.get_long_array_region(&hashes, 0, &mut h_buf).is_err() {
+        return 0;
+    }
+    let u_hashes: Vec<u64> = h_buf.iter().map(|&v| v as u64).collect();
+    let mut m_buf = vec![0u8; n];
+    let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+        return 0;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&direct_buf) else {
+        return 0;
+    };
+    if ptr.is_null() || cap == 0 {
+        return 0;
+    }
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+    let hits = thumb::fill_direct_buffer_bytes(tile_dim as usize, &u_hashes, dst_slice, &mut m_buf);
+    let m_i8: Vec<i8> = m_buf.iter().map(|&b| b as i8).collect();
+    let _ = env.set_byte_array_region(&out_hit_mask, 0, &m_i8);
+    hits
 }
 
 #[no_mangle]

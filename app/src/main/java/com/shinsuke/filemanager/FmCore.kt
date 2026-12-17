@@ -1,6 +1,7 @@
 package com.shinsuke.filemanager
 
 import android.graphics.Bitmap
+import java.nio.ByteBuffer
 
 import java.io.File
 
@@ -50,6 +51,14 @@ object FmCore {
     external fun ultraPutHash(hash: Long, data: ByteArray)
     external fun microPutHash(hash: Long, data: ByteArray)
     external fun thumbFlush()
+    external fun thumbSetWarmPaused(paused: Boolean)
+    external fun thumbWarmExifBatch(items: String): Int
+    external fun fillDirectBufferFromMmap(
+        hashes: LongArray,
+        tileDim: Int,
+        directBuf: ByteBuffer,
+        outHitMask: ByteArray
+    ): Int
     external fun remoteList(conn: String, path: String): String
     external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
     external fun remoteUpload(conn: String, local: String, rpath: String): Boolean
