@@ -80,11 +80,40 @@ class VirtualMediaGridView @JvmOverloads constructor(
             var totalHits = 0
             var idx = 0
             val n = hashes.size
+            val slotBuf = IntArray(slotsPerPage)
             while (idx < n) {
                 val pageIdx = cursor / slotsPerPage
-                val startSlot = cursor % slotsPerPage
-                val spaceInPage = slotsPerPage - startSlot
-                val count = (n - idx).coerceAtMost(spaceInPage)
+                val pageBase = pageIdx * slotsPerPage
+                val want = n - idx
+                var count = 0
+
+                // Prefer free slots on current page so misses never waste slots
+                for (s in 0 until slotsPerPage) {
+                    if (slotToHash[pageBase + s] == 0L) {
+                        slotBuf[count++] = s
+                        if (count == want) break
+                    }
+                }
+                if (count == 0) {
+                    // Page is full: evict ring-buffer slots on this page
+                    val startSlot = cursor % slotsPerPage
+                    val spaceInPage = slotsPerPage - startSlot
+                    count = want.coerceAtMost(spaceInPage)
+                    for (i in 0 until count) {
+                        slotBuf[i] = startSlot + i
+                    }
+                    cursor = (pageBase + startSlot + count) % totalSlots
+                } else {
+                    // If all free slots on this page are now being tried and page may be full,
+                    // advance cursor to next page when no free slots remain after this batch
+                    var freeLeft = 0
+                    for (s in 0 until slotsPerPage) {
+                        if (slotToHash[pageBase + s] == 0L) freeLeft++
+                    }
+                    if (freeLeft <= count) {
+                        cursor = (pageBase + slotsPerPage) % totalSlots
+                    }
+                }
 
                 var bmp = pages[pageIdx]
                 if (bmp == null || bmp.isRecycled) {
@@ -97,30 +126,26 @@ class VirtualMediaGridView @JvmOverloads constructor(
                 val hitMask = ByteArray(count)
                 for (i in 0 until count) {
                     batchHashes[i] = hashes[idx + i]
-                    batchSlots[i] = startSlot + i
+                    batchSlots[i] = slotBuf[i]
                 }
 
                 val hits = FmCore.fillAtlasFromMmap(batchHashes, batchSlots, bmp, tileDim, hitMask)
                 if (hits > 0) {
                     totalHits += hits
-                    // Compact hits into the actually allocated slots? Even simpler:
-                    // only advance cursor over slots that hit if all hit, or mark all slots cleanly:
-                    // For simplicity and zero extra JNI calls, clear evicted hashes in the used range
-                    // and record hits at their written slot.
-                    for (i in 0 until count) {
-                        val absSlot = pageIdx * slotsPerPage + startSlot + i
-                        val oldHash = slotToHash[absSlot]
-                        if (oldHash != 0L) {
-                            hashToLoc.remove(oldHash, (pageIdx shl 8) or (startSlot + i))
-                            slotToHash[absSlot] = 0L
-                        }
-                        if (hitMask[i].toInt() != 0) {
-                            val h = batchHashes[i]
-                            slotToHash[absSlot] = h
-                            hashToLoc[h] = (pageIdx shl 8) or (startSlot + i)
-                        }
+                }
+                for (i in 0 until count) {
+                    val slotInPage = batchSlots[i]
+                    val absSlot = pageBase + slotInPage
+                    val oldHash = slotToHash[absSlot]
+                    if (oldHash != 0L) {
+                        hashToLoc.remove(oldHash, (pageIdx shl 8) or slotInPage)
+                        slotToHash[absSlot] = 0L
                     }
-                    cursor = (cursor + count) % totalSlots
+                    if (hitMask[i].toInt() != 0) {
+                        val h = batchHashes[i]
+                        slotToHash[absSlot] = h
+                        hashToLoc[h] = (pageIdx shl 8) or slotInPage
+                    }
                 }
                 idx += count
             }
@@ -155,6 +180,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private val wakeSem = Semaphore(1)
     private val destroyed = AtomicBoolean(false)
     private val inFlightDecodes = ConcurrentHashMap.newKeySet<Long>()
+    private val failedHashes = ConcurrentHashMap.newKeySet<Long>()
 
     private val tier0 = AtlasPool(tileDim = 32, maxPages = 16)
     private val tier1 = AtlasPool(tileDim = 64, maxPages = 12)
@@ -250,15 +276,18 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     if (w.gen != dataGen.get()) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
-                    if (!tier1.contains(h) && inFlightDecodes.add(h)) {
+                    if (!tier1.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
                         needDecode.add(item.row)
-                        if (needDecode.size >= 32) break
+                        if (needDecode.size >= 64) break
                     }
                 }
                 for (row in needDecode) {
                     val h = ThumbEngine.thumbHash(mode, row)
-                    ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) {
+                    ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok ->
                         inFlightDecodes.remove(h)
+                        if (!ok && !highSpeed) {
+                            failedHashes.add(h)
+                        }
                         signalLoader()
                     }
                 }
@@ -373,6 +402,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
         selectedKeys = newSelectedKeys
         dataGen.incrementAndGet()
         inFlightDecodes.clear()
+        failedHashes.clear()
         scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
         updateVisibleWindow()
         invalidate()
@@ -387,6 +417,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
         tier0.clear()
         tier1.clear()
         inFlightDecodes.clear()
+        failedHashes.clear()
         dataGen.incrementAndGet()
         updateVisibleWindow()
         invalidate()
@@ -456,6 +487,9 @@ class VirtualMediaGridView @JvmOverloads constructor(
         highSpeed = fast
         ThumbEngine.setFastScrolling(fast)
         ThumbEngine.setScrolling(fast)
+        if (!fast) {
+            inFlightDecodes.clear()
+        }
     }
 
     private fun updateVisibleWindow() {
@@ -482,7 +516,20 @@ class VirtualMediaGridView @JvmOverloads constructor(
         updateVisibleWindow()
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE) {
+            inFlightDecodes.clear()
+            updateVisibleWindow()
+            invalidate()
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            isPinching = false
+            pinchScale = 1f
+        }
         scaleDetector.onTouchEvent(event)
         if (event.pointerCount >= 2 || isPinching) {
             if (event.actionMasked == MotionEvent.ACTION_UP ||

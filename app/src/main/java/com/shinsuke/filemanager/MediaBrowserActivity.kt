@@ -183,7 +183,9 @@ class MediaBrowserActivity : AppCompatActivity() {
             }
         }
         fastScroller.onDragIdle = {
-            if (!useVirtualGrid()) {
+            if (useVirtualGrid()) {
+                virtualGrid.setExternalFastScrolling(false)
+            } else {
                 refreshVisibleAndPrefetch(forceDiskDecode = true)
             }
         }

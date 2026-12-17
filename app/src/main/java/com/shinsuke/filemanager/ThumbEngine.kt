@@ -306,27 +306,32 @@ object ThumbEngine {
         appCtx: Context,
         mode: Int,
         row: MediaRow,
-        onDone: () -> Unit
+        onDone: (Boolean) -> Unit
     ) {
         val key = thumbKey(mode, row)
         val hash = thumbHash(mode, row)
         val uri = row.cachedUri ?: (if (row.id >= 0) Media.uriFor(row.id, mode).also { row.cachedUri = it } else null)
         workers.execute {
-            if (fastScrolling) return@execute
-            val packBytes = FmCore.thumbGet(key)
-            if (packBytes != null && packBytes.isNotEmpty()) {
-                val bmp = decodePackBytes(packBytes, MICRO_DIM)
+            var ok = false
+            try {
+                if (fastScrolling) return@execute
+                val packBytes = FmCore.thumbGet(key)
+                if (packBytes != null && packBytes.isNotEmpty()) {
+                    val bmp = decodePackBytes(packBytes, MICRO_DIM)
+                    if (bmp != null) {
+                        saveUltraAndMicro(hash, bmp)
+                        ok = true
+                        return@execute
+                    }
+                }
+                val bmp = decodeOrFetch(appCtx, key, mode, uri, row.path, 112)
                 if (bmp != null) {
                     saveUltraAndMicro(hash, bmp)
-                    if (!bmp.isRecycled) bmp.recycle()
-                    onDone()
-                    return@execute
+                    ok = true
                 }
-            }
-            val bmp = decodeOrFetch(appCtx, key, mode, uri, row.path, 112)
-            if (bmp != null) {
-                saveUltraAndMicro(hash, bmp)
-                onDone()
+            } catch (_: Throwable) {
+            } finally {
+                onDone(ok)
             }
         }
     }
