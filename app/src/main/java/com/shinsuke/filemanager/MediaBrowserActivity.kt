@@ -3,6 +3,7 @@ package com.shinsuke.filemanager
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -83,6 +84,9 @@ class MediaBrowserActivity : AppCompatActivity() {
     private lateinit var tvFolder: TextView
     private lateinit var spacer: View
     private lateinit var btnUp: View
+    private lateinit var selectionBar: View
+    private lateinit var pasteBar: View
+    private lateinit var btnActRename: View
 
     private lateinit var folderAdapter: FolderAdapter
     private lateinit var mediaAdapter: MediaAdapter
@@ -116,6 +120,22 @@ class MediaBrowserActivity : AppCompatActivity() {
         tvFolder = findViewById(R.id.tvFolder)
         spacer = findViewById(R.id.spacer)
         btnUp = findViewById(R.id.btnUp)
+        selectionBar = findViewById(R.id.selectionBar)
+        pasteBar = findViewById(R.id.pasteBar)
+        btnActRename = findViewById(R.id.btnActRename)
+
+        findViewById<View>(R.id.btnActCopy).setOnClickListener { copyOrMoveSelection(false) }
+        findViewById<View>(R.id.btnActMove).setOnClickListener { copyOrMoveSelection(true) }
+        btnActRename.setOnClickListener {
+            if (selected.size == 1) renameSelected(selected.values.first())
+        }
+        findViewById<View>(R.id.btnActDelete).setOnClickListener { confirmDeleteSelected() }
+        findViewById<View>(R.id.btnActMore).setOnClickListener { showMoreSelectionDialog() }
+        findViewById<View>(R.id.btnPasteCancel).setOnClickListener {
+            FileClipboard.clear()
+            updatePasteBar()
+        }
+        findViewById<View>(R.id.btnPasteExec).setOnClickListener { executePaste() }
 
         val ivCat = findViewById<ImageView>(R.id.ivCat)
         ivCat.setImageResource(
@@ -407,6 +427,11 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private fun isGridCategory(): Boolean = mode == M_IMAGES || mode == M_VIDEOS
 
+    override fun onResume() {
+        super.onResume()
+        updatePasteBar()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         ThumbEngine.cancelWarmup()
@@ -495,6 +520,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         ThumbEngine.cancelWarmup()
         ThumbEngine.clearPending()
         updateHeader()
+        updatePasteBar()
         emptyBox.visibility = View.GONE
         if (isShowingFolderList()) {
             val span = gridSpanForFolders()
@@ -782,7 +808,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             if (selected.isEmpty()) {
                 actionMode?.finish()
             } else {
-                actionMode?.title = "${selected.size}件"
+                updateSelectionUi()
                 mediaAdapter.notifyDataSetChanged()
             }
             return
@@ -793,53 +819,186 @@ class MediaBrowserActivity : AppCompatActivity() {
     private fun startSelection(row: MediaRow) {
         if (actionMode == null) actionMode = startSupportActionMode(actionCb)
         selected[rowKey(row)] = row
-        actionMode?.title = "${selected.size}件"
+        updateSelectionUi()
         mediaAdapter.notifyDataSetChanged()
+    }
+
+    private fun updateSelectionUi() {
+        actionMode?.title = "${selected.size}/${filteredRows.size}"
+        selectionBar.visibility = View.VISIBLE
+        pasteBar.visibility = View.GONE
+        val single = selected.size == 1
+        btnActRename.isEnabled = single
+        btnActRename.alpha = if (single) 1f else 0.4f
+    }
+
+    private fun updatePasteBar() {
+        val show = FileClipboard.hasItems() && actionMode == null && !isShowingFolderList()
+        pasteBar.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun selectedFiles(): List<File> =
+        selected.values.mapNotNull { r -> r.path?.let { File(it) }?.takeIf { it.exists() } }
+
+    private fun copyOrMoveSelection(move: Boolean) {
+        val files = selectedFiles()
+        if (files.isEmpty()) {
+            Util.toast(this, "対象ファイルが見つかりません")
+            return
+        }
+        FileClipboard.set(files, move)
+        actionMode?.finish()
+        updatePasteBar()
+        Util.toast(this, if (move) "${files.size}件を切り取りました。貼り付け先で「貼り付け」を押してください" else "${files.size}件をコピーしました。貼り付け先で「貼り付け」を押してください")
+    }
+
+    private fun confirmDeleteSelected() {
+        val items = selected.values.toList()
+        if (items.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle(R.string.confirm_delete)
+            .setMessage("${items.size}件を削除しますか？")
+            .setPositiveButton(R.string.ok) { _, _ ->
+                actionMode?.finish()
+                deleteRows(items)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun renameSelected(row: MediaRow) {
+        val path = row.path
+        if (path == null) {
+            Util.toast(this, "このファイルは名前変更できません")
+            return
+        }
+        val file = File(path)
+        val input = android.widget.EditText(this)
+        input.setText(file.name)
+        input.setSelection(file.name.length)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.rename)
+            .setView(input)
+            .setPositiveButton(R.string.ok) { _, _ ->
+                val newName = input.text.toString().trim()
+                if (newName.isEmpty() || newName == "." || newName == ".." || newName.contains('/') || newName.contains('\\')) {
+                    Util.toast(this, "使用できないファイル名です")
+                } else if (newName != file.name) {
+                    val target = File(file.parentFile, newName)
+                    if (target.exists()) {
+                        Util.toast(this, "同名のファイルが存在します")
+                    } else if (FmCore.rename(file.absolutePath, target.absolutePath)) {
+                        MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath, target.absolutePath), null, null)
+                        actionMode?.finish()
+                        reload()
+                    } else {
+                        Util.toast(this, "名前変更に失敗")
+                    }
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showMoreSelectionDialog() {
+        val items = selected.values.toList()
+        if (items.isEmpty()) return
+        val opts = if (items.size == 1) arrayOf(getString(R.string.share), getString(R.string.info)) else arrayOf(getString(R.string.share))
+        AlertDialog.Builder(this)
+            .setTitle(R.string.more)
+            .setItems(opts) { _, which ->
+                when (which) {
+                    0 -> {
+                        if (items.size == 1) shareRow(items.first()) else shareRows(items)
+                        actionMode?.finish()
+                    }
+                    1 -> {
+                        val r = items.first()
+                        val msg = buildString {
+                            append("名前: ").append(r.name).append('\n')
+                            r.path?.let { append("パス: ").append(it).append('\n') }
+                            append("サイズ: ").append(Util.formatSize(r.size)).append('\n')
+                            append("更新: ").append(Util.formatTime(r.mtime))
+                        }
+                        AlertDialog.Builder(this).setTitle(R.string.info).setMessage(msg).setPositiveButton(R.string.ok, null).show()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun currentDirForPaste(): File? {
+        val b = currentBucket ?: return null
+        if (b.isFallbackDir) return File(b.bucketId)
+        val sample = b.samplePath ?: allRows.firstOrNull()?.path
+        return sample?.let { File(it).parentFile }
+    }
+
+    private fun executePaste() {
+        val dstDir = currentDirForPaste()
+        if (dstDir == null || !dstDir.isDirectory) {
+            Util.toast(this, "貼り付け先のフォルダを開いてください")
+            return
+        }
+        val files = FileClipboard.files.toList()
+        if (files.isEmpty()) {
+            FileClipboard.clear()
+            updatePasteBar()
+            return
+        }
+        val move = FileClipboard.isMove
+        val view = layoutInflater.inflate(R.layout.dialog_progress, null)
+        val pb = view.findViewById<ProgressBar>(R.id.pb)
+        val tv = view.findViewById<TextView>(R.id.tv)
+        pb.isIndeterminate = true
+        tv.text = "${files.size}件処理中..."
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (move) R.string.move else R.string.copy)
+            .setView(view)
+            .setCancelable(false)
+            .create()
+        dlg.show()
+        lifecycleScope.launch {
+            val ok = if (move) FileOps.move(files, dstDir) { _, _ -> } else FileOps.copy(files, dstDir) { _, _ -> }
+            val scanPaths = ArrayList<String>()
+            files.forEach { src ->
+                scanPaths.add(src.absolutePath)
+                scanPaths.add(File(dstDir, src.name).absolutePath)
+            }
+            MediaScannerConnection.scanFile(this@MediaBrowserActivity, scanPaths.toTypedArray(), null, null)
+            DirCache.clear()
+            FileClipboard.clear()
+            dlg.dismiss()
+            updatePasteBar()
+            Util.toast(this@MediaBrowserActivity, if (ok) "貼り付けました" else "一部のファイルでエラー")
+            reload()
+        }
     }
 
     private val actionCb = object : ActionMode.Callback {
         override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
             menu.add(0, 1, 0, R.string.select_all)
-            menu.add(0, 2, 1, R.string.share)
-            menu.add(0, 3, 2, R.string.delete)
             return true
         }
 
         override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
 
         override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-            when (item.itemId) {
-                1 -> {
-                    selected.clear()
-                    filteredRows.forEach { selected[rowKey(it)] = it }
-                    actionMode?.title = "${selected.size}件"
-                    mediaAdapter.notifyDataSetChanged()
-                    return true
-                }
-                2 -> {
-                    val items = selected.values.toList()
-                    if (items.size == 1) shareRow(items.first())
-                    else if (items.size > 1) shareRows(items)
-                }
-                3 -> {
-                    val items = selected.values.toList()
-                    AlertDialog.Builder(this@MediaBrowserActivity)
-                        .setTitle(R.string.confirm_delete)
-                        .setMessage("${items.size}件を削除しますか？")
-                        .setPositiveButton(R.string.ok) { _, _ ->
-                            deleteRows(items)
-                        }
-                        .setNegativeButton(R.string.cancel, null)
-                        .show()
-                }
+            if (item.itemId == 1) {
+                selected.clear()
+                filteredRows.forEach { selected[rowKey(it)] = it }
+                updateSelectionUi()
+                mediaAdapter.notifyDataSetChanged()
+                return true
             }
-            mode.finish()
-            return true
+            return false
         }
 
         override fun onDestroyActionMode(mode: ActionMode) {
             actionMode = null
             selected.clear()
+            selectionBar.visibility = View.GONE
+            updatePasteBar()
             mediaAdapter.notifyDataSetChanged()
         }
     }

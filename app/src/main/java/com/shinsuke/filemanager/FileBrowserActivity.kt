@@ -1,6 +1,7 @@
 package com.shinsuke.filemanager
 
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.os.Bundle
 import androidx.appcompat.view.ActionMode
 import android.view.Menu
@@ -44,6 +45,9 @@ class FileBrowserActivity : AppCompatActivity() {
     private var fullList: List<Node> = emptyList()
     private var query = ""
     private lateinit var adapter: FileAdapter
+    private lateinit var selectionBar: View
+    private lateinit var pasteBar: View
+    private lateinit var btnActRename: View
 
     private val pickLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
@@ -77,6 +81,33 @@ class FileBrowserActivity : AppCompatActivity() {
         rec.layoutManager = LinearLayoutManager(this)
         adapter = FileAdapter()
         rec.adapter = adapter
+        selectionBar = findViewById(R.id.selectionBar)
+        pasteBar = findViewById(R.id.pasteBar)
+        btnActRename = findViewById(R.id.btnActRename)
+        findViewById<View>(R.id.btnActCopy).setOnClickListener { copyOrMoveClipboard(false) }
+        findViewById<View>(R.id.btnActMove).setOnClickListener { copyOrMoveClipboard(true) }
+        btnActRename.setOnClickListener {
+            if (selected.size == 1) {
+                val single = selected.values.first()
+                actionMode?.finish()
+                renameDialog(single)
+            }
+        }
+        findViewById<View>(R.id.btnActDelete).setOnClickListener {
+            val files = selected.values.map { it.file }
+            if (files.isNotEmpty()) {
+                actionMode?.finish()
+                if (Prefs.confirmDelete) {
+                    confirmDelete("ごみ箱へ移動しますか？") { doDeleteToTrash(files) }
+                } else doDeleteToTrash(files)
+            }
+        }
+        findViewById<View>(R.id.btnActMore).setOnClickListener { showMoreBottomDialog() }
+        findViewById<View>(R.id.btnPasteCancel).setOnClickListener {
+            FileClipboard.clear()
+            updatePasteBar()
+        }
+        findViewById<View>(R.id.btnPasteExec).setOnClickListener { executePaste() }
         findViewById<FastScrollerView>(R.id.fastScroller).attach(rec) { pos ->
             val list = adapter.currentList
             val n = list.getOrNull(pos) ?: return@attach ""
@@ -96,6 +127,128 @@ class FileBrowserActivity : AppCompatActivity() {
             }
         }
         load(startDir)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updatePasteBar()
+    }
+
+    private fun updatePasteBar() {
+        val show = mode == MODE_NORMAL && FileClipboard.hasItems() && actionMode == null
+        pasteBar.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun updateSelectionUi() {
+        actionMode?.title = "${selected.size}/${adapter.currentList.size}"
+        if (mode == MODE_NORMAL) {
+            selectionBar.visibility = View.VISIBLE
+            pasteBar.visibility = View.GONE
+            val single = selected.size == 1
+            btnActRename.isEnabled = single
+            btnActRename.alpha = if (single) 1f else 0.4f
+        }
+    }
+
+    private fun copyOrMoveClipboard(move: Boolean) {
+        val files = selected.values.map { it.file }
+        if (files.isEmpty()) return
+        FileClipboard.set(files, move)
+        actionMode?.finish()
+        updatePasteBar()
+        Util.toast(this, if (move) "${files.size}件を切り取りました。貼り付け先で「貼り付け」を押してください" else "${files.size}件をコピーしました。貼り付け先で「貼り付け」を押してください")
+    }
+
+    private fun executePaste() {
+        val files = FileClipboard.files.toList()
+        if (files.isEmpty()) {
+            FileClipboard.clear()
+            updatePasteBar()
+            return
+        }
+        val move = FileClipboard.isMove
+        val dst = currentDir
+        val view = layoutInflater.inflate(R.layout.dialog_progress, null)
+        val pb = view.findViewById<ProgressBar>(R.id.pb)
+        val tv = view.findViewById<TextView>(R.id.tv)
+        pb.isIndeterminate = true
+        tv.text = "${files.size}件処理中..."
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (move) R.string.move else R.string.copy)
+            .setView(view)
+            .setCancelable(false)
+            .create()
+        dlg.show()
+        lifecycleScope.launch {
+            val ok = if (move) FileOps.move(files, dst) { _, _ -> } else FileOps.copy(files, dst) { _, _ -> }
+            val scanPaths = ArrayList<String>()
+            files.forEach { src ->
+                scanPaths.add(src.absolutePath)
+                scanPaths.add(File(dst, src.name).absolutePath)
+            }
+            MediaScannerConnection.scanFile(this@FileBrowserActivity, scanPaths.toTypedArray(), null, null)
+            DirCache.clear()
+            FileClipboard.clear()
+            dlg.dismiss()
+            updatePasteBar()
+            Util.toast(this@FileBrowserActivity, if (ok) "貼り付けました" else "一部のファイルでエラー")
+            reload()
+        }
+    }
+
+    private fun showMoreBottomDialog() {
+        val files = selected.values.map { it.file }
+        val single = selected.values.firstOrNull()
+        if (files.isEmpty()) return
+        val labels = ArrayList<String>()
+        val actions = ArrayList<() -> Unit>()
+        labels.add(getString(R.string.share))
+        actions.add {
+            if (files.size == 1) shareFile(files.first()) else shareFiles(files)
+            actionMode?.finish()
+        }
+        labels.add(getString(R.string.zip))
+        actions.add {
+            val f = files.first()
+            var dest = File(f.parentFile ?: Util.extRoot, f.name + ".zip")
+            var i = 1
+            while (dest.exists()) {
+                dest = File(f.parentFile ?: Util.extRoot, f.name + "($i).zip")
+                i++
+            }
+            actionMode?.finish()
+            runZip(files, dest)
+        }
+        if (single != null && single.file.extension.equals("zip", true)) {
+            labels.add(getString(R.string.unzip))
+            actions.add {
+                actionMode?.finish()
+                runUnzip(single.file)
+            }
+        }
+        if (single != null) {
+            val favs = Prefs.favorites(this)
+            labels.add(if (favs.contains(single.path)) "お気に入り解除" else getString(R.string.favorites))
+            actions.add {
+                if (favs.contains(single.path)) {
+                    Prefs.removeFavorite(this, single.path)
+                    Util.toast(this, "お気に入りを解除しました")
+                } else {
+                    Prefs.addFavorite(this, single.path)
+                    Util.toast(this, "お気に入りに追加しました")
+                }
+                actionMode?.finish()
+            }
+            labels.add(getString(R.string.info))
+            actions.add {
+                actionMode?.finish()
+                infoDialog(single)
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.more)
+            .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
+            .show()
     }
 
     private fun load(dir: File) {
@@ -120,6 +273,7 @@ class FileBrowserActivity : AppCompatActivity() {
             }
             fullList = items
             applyQuery()
+            updatePasteBar()
         }
     }
 
@@ -141,7 +295,7 @@ class FileBrowserActivity : AppCompatActivity() {
             if (selected.isEmpty()) {
                 actionMode?.finish()
             } else {
-                actionMode?.title = "${selected.size}件"
+                updateSelectionUi()
                 actionMode?.invalidate()
                 adapter.notifyDataSetChanged()
             }
@@ -181,8 +335,8 @@ class FileBrowserActivity : AppCompatActivity() {
     private fun startSelection(n: Node) {
         if (actionMode == null) actionMode = startSupportActionMode(actionCb)
         selected[n.path] = n
+        updateSelectionUi()
         adapter.notifyDataSetChanged()
-        actionMode?.title = "${selected.size}件"
     }
 
     private val actionCb = object : ActionMode.Callback {
@@ -192,6 +346,10 @@ class FileBrowserActivity : AppCompatActivity() {
         }
 
         override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+            if (this@FileBrowserActivity.mode == MODE_NORMAL) {
+                for (i in 0 until menu.size()) menu.getItem(i).isVisible = false
+                return true
+            }
             val single = selected.size == 1
             val trash = this@FileBrowserActivity.mode == MODE_TRASH
             val first = selected.values.firstOrNull()
@@ -217,14 +375,12 @@ class FileBrowserActivity : AppCompatActivity() {
             val isTrashMode = this@FileBrowserActivity.mode == MODE_TRASH
             when (item.itemId) {
                 R.id.act_copy -> {
-                    pendingMove = false
-                    pickLauncher.launch(Intent(this@FileBrowserActivity, FileBrowserActivity::class.java)
-                        .putExtra(EXTRA_MODE, MODE_PICK))
+                    copyOrMoveClipboard(false)
+                    return true
                 }
                 R.id.act_move -> {
-                    pendingMove = true
-                    pickLauncher.launch(Intent(this@FileBrowserActivity, FileBrowserActivity::class.java)
-                        .putExtra(EXTRA_MODE, MODE_PICK))
+                    copyOrMoveClipboard(true)
+                    return true
                 }
                 R.id.act_zip -> {
                     if (files.isNotEmpty()) {
@@ -298,6 +454,8 @@ class FileBrowserActivity : AppCompatActivity() {
         override fun onDestroyActionMode(mode: ActionMode) {
             actionMode = null
             selected.clear()
+            selectionBar.visibility = View.GONE
+            updatePasteBar()
             adapter.notifyDataSetChanged()
         }
     }
@@ -455,6 +613,7 @@ class FileBrowserActivity : AppCompatActivity() {
                     val target = File(n.file.parentFile, newName)
                     if (target.exists()) Util.toast(this, "同名のファイルが存在します")
                     else if (FmCore.rename(n.file.absolutePath, target.absolutePath)) {
+                        MediaScannerConnection.scanFile(this, arrayOf(n.file.absolutePath, target.absolutePath), null, null)
                         DirCache.invalidate((n.file.parentFile ?: Util.extRoot).absolutePath)
                         reload()
                     } else Util.toast(this, "名前変更に失敗")
@@ -595,7 +754,7 @@ class FileBrowserActivity : AppCompatActivity() {
                 selected.clear()
                 adapter.currentList.forEach { selected[it.path] = it }
                 if (actionMode == null) actionMode = startSupportActionMode(actionCb)
-                actionMode?.title = "${selected.size}件"
+                updateSelectionUi()
                 adapter.notifyDataSetChanged()
                 true
             }

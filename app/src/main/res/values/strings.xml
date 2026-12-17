@@ -63,4 +63,7 @@
     <string name="view_options">表示設定</string>
     <string name="grant_access">アクセス権限を許可</string>
     <string name="open_external">外部アプリ</string>
+    <string name="rename_long">名前の変更</string>
+    <string name="more">その他</string>
+    <string name="paste">貼り付け</string>
 </resources>

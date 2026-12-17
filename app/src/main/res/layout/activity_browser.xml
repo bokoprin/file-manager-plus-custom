@@ -51,6 +51,9 @@
             android:visibility="gone" />
     </FrameLayout>
 
+    <include layout="@layout/bar_selection" />
+    <include layout="@layout/bar_paste" />
+
     <Button
         android:id="@+id/btnPickHere"
         android:layout_width="match_parent"
