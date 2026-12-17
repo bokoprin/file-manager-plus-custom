@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -32,7 +34,8 @@ class VirtualMediaGridView @JvmOverloads constructor(
         val firstIdx: Int,
         val lastIdx: Int,
         val gen: Int,
-        val highSpeed: Boolean
+        val highSpeed: Boolean,
+        val dir: Int
     )
 
     private class AtlasPool(
@@ -48,6 +51,10 @@ class VirtualMediaGridView @JvmOverloads constructor(
         private val slotToHash = LongArray(totalSlots)
         private val hashToLoc = ConcurrentHashMap<Long, Int>(totalSlots)
         private var cursor = 0
+        private val slotBuf = IntArray(slotsPerPage)
+        private val batchHashes = LongArray(slotsPerPage)
+        private val batchSlots = IntArray(slotsPerPage)
+        private val hitMask = ByteArray(slotsPerPage)
 
         @Synchronized
         fun clear() {
@@ -80,7 +87,6 @@ class VirtualMediaGridView @JvmOverloads constructor(
             var totalHits = 0
             var idx = 0
             val n = hashes.size
-            val slotBuf = IntArray(slotsPerPage)
             while (idx < n) {
                 val pageIdx = cursor / slotsPerPage
                 val pageBase = pageIdx * slotsPerPage
@@ -104,8 +110,6 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     }
                     cursor = (pageBase + startSlot + count) % totalSlots
                 } else {
-                    // If all free slots on this page are now being tried and page may be full,
-                    // advance cursor to next page when no free slots remain after this batch
                     var freeLeft = 0
                     for (s in 0 until slotsPerPage) {
                         if (slotToHash[pageBase + s] == 0L) freeLeft++
@@ -121,12 +125,12 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     pages[pageIdx] = bmp
                 }
 
-                val batchHashes = LongArray(count)
-                val batchSlots = IntArray(count)
-                val hitMask = ByteArray(count)
                 for (i in 0 until count) {
                     batchHashes[i] = hashes[idx + i]
                     batchSlots[i] = slotBuf[i]
+                }
+                if (count < slotsPerPage) {
+                    java.util.Arrays.fill(batchSlots, count, slotsPerPage, -1)
                 }
 
                 val hits = FmCore.fillAtlasFromMmap(batchHashes, batchSlots, bmp, tileDim, hitMask)
@@ -156,10 +160,12 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private val padH = 2f * density
     private val cellGap = 1f * density
+    private val labelH = 22f * density
 
     private var entries: List<GridEntry> = emptyList()
     private var mode: Int = MediaBrowserActivity.M_IMAGES
     private var span: Int = 4
+    private var showFileNames: Boolean = false
     private var selectedKeys: Set<String> = emptySet()
 
     var onItemClick: ((MediaRow) -> Unit)? = null
@@ -168,6 +174,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
     var onScrollChanged: (() -> Unit)? = null
 
     private var scrollYPos = 0f
+    private var scrollDir = 0
     private val scroller = OverScroller(context)
     private var highSpeed = false
     private var isPinching = false
@@ -222,6 +229,14 @@ class VirtualMediaGridView @JvmOverloads constructor(
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
+    private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ContextCompat.getColor(context, R.color.text_main)
+        textSize = 11f * density
+        textAlign = Paint.Align.CENTER
+    }
+    private val needTier0Buf = ArrayList<Long>(512)
+    private val needTier1Buf = ArrayList<Long>(512)
+    private val needDecodeBuf = ArrayList<MediaRow>(64)
 
     private val loaderThread = Thread({
         val appCtx = context.applicationContext
@@ -237,39 +252,48 @@ class VirtualMediaGridView @JvmOverloads constructor(
             val snapshot = entries
             if (snapshot.isEmpty() || w.gen != dataGen.get()) continue
 
-            val prefetchPad = (span * 4).coerceAtLeast(32)
-            val from = (w.firstIdx - prefetchPad).coerceAtLeast(0)
-            val to = (w.lastIdx + prefetchPad).coerceAtMost(snapshot.size - 1)
+            val padBefore = when {
+                w.dir < 0 -> (span * 8).coerceAtLeast(48)
+                w.dir > 0 -> (span * 2).coerceAtLeast(16)
+                else -> (span * 4).coerceAtLeast(32)
+            }
+            val padAfter = when {
+                w.dir > 0 -> (span * 8).coerceAtLeast(48)
+                w.dir < 0 -> (span * 2).coerceAtLeast(16)
+                else -> (span * 4).coerceAtLeast(32)
+            }
+            val from = (w.firstIdx - padBefore).coerceAtLeast(0)
+            val to = (w.lastIdx + padAfter).coerceAtMost(snapshot.size - 1)
 
-            val needTier0 = ArrayList<Long>(256)
+            needTier0Buf.clear()
             for (i in from..to) {
                 if (w.gen != dataGen.get()) break
                 val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                 val h = ThumbEngine.thumbHash(mode, item.row)
                 if (!tier0.contains(h) && !tier1.contains(h)) {
-                    needTier0.add(h)
+                    needTier0Buf.add(h)
                 }
             }
-            if (needTier0.isNotEmpty() && w.gen == dataGen.get()) {
-                val hits = tier0.fillBatch(needTier0)
+            if (needTier0Buf.isNotEmpty() && w.gen == dataGen.get()) {
+                val hits = tier0.fillBatch(needTier0Buf)
                 if (hits > 0) postInvalidateOnAnimation()
             }
 
             if (!w.highSpeed && w.gen == dataGen.get()) {
                 val visFrom = w.firstIdx.coerceAtLeast(0)
                 val visTo = (w.lastIdx + span * 2).coerceAtMost(snapshot.size - 1)
-                val needTier1 = ArrayList<Long>(256)
-                val needDecode = ArrayList<MediaRow>(32)
+                needTier1Buf.clear()
+                needDecodeBuf.clear()
                 for (i in visFrom..visTo) {
                     if (w.gen != dataGen.get()) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
                     if (!tier1.contains(h)) {
-                        needTier1.add(h)
+                        needTier1Buf.add(h)
                     }
                 }
-                if (needTier1.isNotEmpty() && w.gen == dataGen.get()) {
-                    val hits = tier1.fillBatch(needTier1)
+                if (needTier1Buf.isNotEmpty() && w.gen == dataGen.get()) {
+                    val hits = tier1.fillBatch(needTier1Buf)
                     if (hits > 0) postInvalidateOnAnimation()
                 }
                 for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
@@ -277,11 +301,11 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
                     if (!tier1.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
-                        needDecode.add(item.row)
-                        if (needDecode.size >= 64) break
+                        needDecodeBuf.add(item.row)
+                        if (needDecodeBuf.size >= 64) break
                     }
                 }
-                for (row in needDecode) {
+                for (row in needDecodeBuf) {
                     val h = ThumbEngine.thumbHash(mode, row)
                     ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok ->
                         inFlightDecodes.remove(h)
@@ -320,6 +344,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
 
             val nextScroll = (scrollYPos + distanceY).coerceIn(0f, maxScrollY())
             if (nextScroll != scrollYPos) {
+                scrollDir = if (nextScroll > scrollYPos) 1 else -1
                 scrollYPos = nextScroll
                 updateSpeedState(vel)
                 updateVisibleWindow()
@@ -394,11 +419,13 @@ class VirtualMediaGridView @JvmOverloads constructor(
         newEntries: List<GridEntry>,
         newMode: Int,
         newSpan: Int,
-        newSelectedKeys: Set<String>
+        newSelectedKeys: Set<String>,
+        showNames: Boolean = false
     ) {
         entries = newEntries
         mode = newMode
         span = newSpan.coerceAtLeast(1)
+        showFileNames = showNames
         selectedKeys = newSelectedKeys
         dataGen.incrementAndGet()
         inFlightDecodes.clear()
@@ -442,14 +469,22 @@ class VirtualMediaGridView @JvmOverloads constructor(
         val rh = rowHeight()
         if (rh <= 0f || entries.isEmpty()) return
         val row = (pos.coerceIn(0, entries.size - 1)) / span
-        scrollYPos = (row * rh).coerceIn(0f, maxScrollY())
+        val next = (row * rh).coerceIn(0f, maxScrollY())
+        scrollDir = if (next > scrollYPos) 1 else if (next < scrollYPos) -1 else 0
+        scrollYPos = next
         updateVisibleWindow()
         invalidate()
     }
 
-    private fun rowHeight(): Float {
+    private fun cellSize(): Float {
         if (width <= 0 || span <= 0) return 0f
         return (width - padH * 2f) / span
+    }
+
+    private fun rowHeight(): Float {
+        val cs = cellSize()
+        if (cs <= 0f) return 0f
+        return if (showFileNames) cs + labelH else cs
     }
 
     private fun totalRows(): Int {
@@ -500,7 +535,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
         val lastRow = ((scrollYPos + height) / rh).toInt().coerceIn(firstRow, (total - 1).coerceAtLeast(0))
         val firstIdx = (firstRow * span).coerceIn(0, entries.size - 1)
         val lastIdx = ((lastRow + 1) * span - 1).coerceIn(firstIdx, entries.size - 1)
-        windowRef.set(VisibleWindow(firstIdx, lastIdx, dataGen.get(), highSpeed))
+        windowRef.set(VisibleWindow(firstIdx, lastIdx, dataGen.get(), highSpeed, scrollDir))
         signalLoader()
     }
 
@@ -554,12 +589,15 @@ class VirtualMediaGridView @JvmOverloads constructor(
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
-            scrollYPos = scroller.currY.toFloat().coerceIn(0f, maxScrollY())
+            val next = scroller.currY.toFloat().coerceIn(0f, maxScrollY())
+            scrollDir = if (next > scrollYPos) 1 else if (next < scrollYPos) -1 else scrollDir
+            scrollYPos = next
             updateSpeedState(scroller.currVelocity)
             updateVisibleWindow()
             onScrollChanged?.invoke()
             postInvalidateOnAnimation()
         } else if (highSpeed && !isPinching) {
+            scrollDir = 0
             setHighSpeedMode(false)
             updateVisibleWindow()
             postInvalidateOnAnimation()
@@ -570,32 +608,34 @@ class VirtualMediaGridView @JvmOverloads constructor(
         super.onDraw(canvas)
         val list = entries
         if (list.isEmpty() || span <= 0 || width <= 0) return
-        val cellSize = rowHeight()
-        if (cellSize <= 0f) return
+        val cs = cellSize()
+        val rh = rowHeight()
+        if (cs <= 0f || rh <= 0f) return
 
         val total = totalRows()
-        val firstRow = (scrollYPos / cellSize).toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
-        val lastRow = ((scrollYPos + height) / cellSize).toInt().coerceIn(firstRow, (total - 1).coerceAtLeast(0))
+        val firstRow = (scrollYPos / rh).toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
+        val lastRow = ((scrollYPos + height) / rh).toInt().coerceIn(firstRow, (total - 1).coerceAtLeast(0))
 
         val compactDate = span >= 8
         dateYmPaint.textSize = (if (compactDate) 7.5f else 10f) * density
         dateDayPaint.textSize = (if (compactDate) 12f else 18f) * density
+        val maxTextW = (cs - cellGap * 2f - 4f * density).coerceAtLeast(8f)
 
         for (r in firstRow..lastRow) {
-            val rowTop = r * cellSize - scrollYPos + cellGap
-            val rowBottom = (r + 1) * cellSize - scrollYPos - cellGap
+            val rowTop = r * rh - scrollYPos + cellGap
+            val thumbBottom = rowTop + cs - cellGap * 2f
             for (c in 0 until span) {
                 val idx = r * span + c
                 if (idx >= list.size) break
-                val left = padH + c * cellSize + cellGap
-                val right = padH + (c + 1) * cellSize - cellGap
-                dstRect.set(left, rowTop, right, rowBottom)
+                val left = padH + c * cs + cellGap
+                val right = padH + (c + 1) * cs - cellGap
+                dstRect.set(left, rowTop, right, thumbBottom)
 
                 when (val entry = list[idx]) {
                     is GridEntry.DateTile -> {
                         canvas.drawRoundRect(dstRect, 4f * density, 4f * density, dateBgPaint)
                         val cx = (left + right) * 0.5f
-                        val cy = (rowTop + rowBottom) * 0.5f
+                        val cy = (rowTop + thumbBottom) * 0.5f
                         canvas.drawText(entry.ym, cx, cy - 6f * density, dateYmPaint)
                         canvas.drawText(entry.day, cx, cy + 7f * density, dateDayPaint)
                         canvas.drawText(entry.dow, cx, cy + 17f * density, dateYmPaint)
@@ -603,16 +643,26 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     is GridEntry.MediaItem -> {
                         val row = entry.row
                         val h = ThumbEngine.thumbHash(mode, row)
-                        val bmp = tier1.lookup(h, srcRect) ?: tier0.lookup(h, srcRect)
-                        if (bmp != null) {
-                            canvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
+                        val l1Bmp = if (span < 5) ThumbEngine.getCached(ThumbEngine.thumbKey(mode, row)) else null
+                        if (l1Bmp != null && !l1Bmp.isRecycled) {
+                            srcRect.set(0, 0, l1Bmp.width, l1Bmp.height)
+                            canvas.drawBitmap(l1Bmp, srcRect, dstRect, tilePaint)
                         } else {
-                            canvas.drawRect(dstRect, placeholderPaint)
+                            val bmp = tier1.lookup(h, srcRect) ?: tier0.lookup(h, srcRect)
+                            if (bmp != null) {
+                                canvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
+                            } else {
+                                canvas.drawRect(dstRect, placeholderPaint)
+                            }
+                        }
+                        if (showFileNames) {
+                            val label = TextUtils.ellipsize(row.name, labelPaint, maxTextW, TextUtils.TruncateAt.END)
+                            canvas.drawText(label, 0, label.length, (left + right) * 0.5f, thumbBottom + 15f * density, labelPaint)
                         }
                         val rk = if (row.id >= 0) "id:${row.id}" else "p:${row.path ?: row.name}"
                         if (selectedKeys.contains(rk)) {
                             canvas.drawRect(dstRect, selectOverlayPaint)
-                            val cr = (cellSize * 0.14f).coerceIn(6f * density, 12f * density)
+                            val cr = (cs * 0.14f).coerceIn(6f * density, 12f * density)
                             val ccx = right - cr - 3f * density
                             val ccy = rowTop + cr + 3f * density
                             canvas.drawCircle(ccx, ccy, cr, checkBgPaint)

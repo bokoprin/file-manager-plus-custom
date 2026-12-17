@@ -72,6 +72,7 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private lateinit var recycler: RecyclerView
     private lateinit var virtualGrid: VirtualMediaGridView
+    private lateinit var glGrid: GlMediaGridView
     private lateinit var fastScroller: FastScrollerView
     private lateinit var loadingView: ProgressBar
     private lateinit var emptyBox: View
@@ -115,6 +116,13 @@ class MediaBrowserActivity : AppCompatActivity() {
         virtualGrid.onPinchSpanDelta = { delta -> changeGridSpan(delta) }
         virtualGrid.onScrollChanged = {
             if (useVirtualGrid()) fastScroller.onExternalScrollChanged()
+        }
+        glGrid = findViewById(R.id.glGrid)
+        glGrid.onItemClick = { row -> onClickRow(row) }
+        glGrid.onItemLongClick = { row -> startSelection(row) }
+        glGrid.onPinchSpanDelta = { delta -> changeGridSpan(delta) }
+        glGrid.onScrollChanged = {
+            if (useGlGrid()) fastScroller.onExternalScrollChanged()
         }
         loadingView = findViewById(R.id.loading)
         emptyBox = findViewById(R.id.emptyBox)
@@ -176,17 +184,17 @@ class MediaBrowserActivity : AppCompatActivity() {
         fastScroller.onDragStateChanged = { dragging ->
             ThumbEngine.setFastScrolling(dragging)
             ThumbEngine.setScrolling(dragging)
-            if (useVirtualGrid()) {
-                virtualGrid.setExternalFastScrolling(dragging)
-            } else if (!dragging) {
-                refreshVisibleAndPrefetch(forceDiskDecode = true)
+            when {
+                useGlGrid() -> glGrid.setExternalFastScrolling(dragging)
+                useVirtualGrid() -> virtualGrid.setExternalFastScrolling(dragging)
+                !dragging -> refreshVisibleAndPrefetch(forceDiskDecode = true)
             }
         }
         fastScroller.onDragIdle = {
-            if (useVirtualGrid()) {
-                virtualGrid.setExternalFastScrolling(false)
-            } else {
-                refreshVisibleAndPrefetch(forceDiskDecode = true)
+            when {
+                useGlGrid() -> glGrid.setExternalFastScrolling(false)
+                useVirtualGrid() -> virtualGrid.setExternalFastScrolling(false)
+                else -> refreshVisibleAndPrefetch(forceDiskDecode = true)
             }
         }
 
@@ -451,10 +459,19 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
+    private val gles3Supported: Boolean by lazy {
+        val am = getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager
+        (am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x30000
+    }
+
+    private fun useGlGrid(): Boolean =
+        !isShowingFolderList() && isGridCategory() && gridSpanForFiles() >= 5 && !Prefs.showDateHeaders && gles3Supported
+
     private fun useVirtualGrid(): Boolean =
-        !isShowingFolderList() && isGridCategory() && gridSpanForFiles() >= 5
+        !isShowingFolderList() && isGridCategory() && gridSpanForFiles() >= 2 && !useGlGrid()
 
     private fun changeGridSpan(stepDelta: Int) {
+        val wasGl = useGlGrid()
         val wasVirtual = useVirtualGrid()
         val curSpan = Prefs.mediaGridSpan
         var idx = spanSteps.indexOfFirst { it >= curSpan }
@@ -463,22 +480,39 @@ class MediaBrowserActivity : AppCompatActivity() {
         val newSpan = spanSteps[nextIdx]
         if (newSpan == curSpan) return
 
-        val firstPos = if (wasVirtual) {
-            virtualGrid.firstVisibleItemIndex()
-        } else {
-            (recycler.layoutManager as? LinearLayoutManager)?.findFirstVisibleItemPosition()?.coerceAtLeast(0) ?: 0
+        val firstPos = when {
+            wasGl -> glGrid.firstVisibleItemIndex()
+            wasVirtual -> virtualGrid.firstVisibleItemIndex()
+            else -> (recycler.layoutManager as? LinearLayoutManager)?.findFirstVisibleItemPosition()?.coerceAtLeast(0) ?: 0
         }
         Prefs.mediaGridSpan = newSpan
+        val nowGl = useGlGrid()
         val nowVirtual = useVirtualGrid()
 
-        if (nowVirtual) {
+        if (nowGl) {
             recycler.visibility = View.GONE
+            virtualGrid.visibility = View.GONE
+            glGrid.visibility = View.VISIBLE
+            glGrid.onResume()
+            fastScroller.attach(glGrid, fastScrollLabelProvider)
+            glGrid.setData(ArrayList(displayEntries), mode, newSpan, selected.keys.toSet())
+            glGrid.post { glGrid.scrollToItemIndex(firstPos) }
+        } else if (nowVirtual) {
+            recycler.visibility = View.GONE
+            glGrid.visibility = View.GONE
             virtualGrid.visibility = View.VISIBLE
             fastScroller.attach(virtualGrid, fastScrollLabelProvider)
-            virtualGrid.setData(ArrayList(displayEntries), mode, newSpan, selected.keys.toSet())
+            virtualGrid.setData(
+                ArrayList(displayEntries),
+                mode,
+                newSpan,
+                selected.keys.toSet(),
+                !Prefs.hideFileName && newSpan < 5
+            )
             virtualGrid.post { virtualGrid.scrollToItemIndex(firstPos) }
         } else {
             virtualGrid.visibility = View.GONE
+            glGrid.visibility = View.GONE
             recycler.visibility = View.VISIBLE
             fastScroller.attach(recycler, fastScrollLabelProvider)
             val lm = recycler.layoutManager as? GridLayoutManager
@@ -501,10 +535,16 @@ class MediaBrowserActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updatePasteBar()
+        if (::glGrid.isInitialized && glGrid.visibility == View.VISIBLE) {
+            glGrid.onResume()
+        }
     }
 
     override fun onPause() {
         super.onPause()
+        if (::glGrid.isInitialized && glGrid.visibility == View.VISIBLE) {
+            glGrid.onPause()
+        }
         FmCore.thumbFlush()
     }
 
@@ -600,19 +640,29 @@ class MediaBrowserActivity : AppCompatActivity() {
         emptyBox.visibility = View.GONE
         if (isShowingFolderList()) {
             virtualGrid.visibility = View.GONE
+            glGrid.visibility = View.GONE
             recycler.visibility = View.VISIBLE
             fastScroller.attach(recycler, fastScrollLabelProvider)
             val span = gridSpanForFolders()
             recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
             recycler.adapter = folderAdapter
             fetchFolders()
+        } else if (useGlGrid()) {
+            recycler.visibility = View.GONE
+            virtualGrid.visibility = View.GONE
+            glGrid.visibility = View.VISIBLE
+            glGrid.onResume()
+            fastScroller.attach(glGrid, fastScrollLabelProvider)
+            fetchAllMedia()
         } else if (useVirtualGrid()) {
             recycler.visibility = View.GONE
+            glGrid.visibility = View.GONE
             virtualGrid.visibility = View.VISIBLE
             fastScroller.attach(virtualGrid, fastScrollLabelProvider)
             fetchAllMedia()
         } else {
             virtualGrid.visibility = View.GONE
+            glGrid.visibility = View.GONE
             recycler.visibility = View.VISIBLE
             fastScroller.attach(recycler, fastScrollLabelProvider)
             val span = gridSpanForFiles()
@@ -657,10 +707,17 @@ class MediaBrowserActivity : AppCompatActivity() {
             else filteredRows.addAll(allRows.filter { it.name.contains(query, true) })
             if (currentBucket?.isFallbackDir == true) sortRows(filteredRows)
             buildDisplayEntries()
-            if (useVirtualGrid()) {
-                virtualGrid.setData(ArrayList(displayEntries), mode, gridSpanForFiles(), selected.keys.toSet())
-            } else {
-                mediaAdapter.submit(ArrayList(displayEntries))
+            val span = gridSpanForFiles()
+            when {
+                useGlGrid() -> glGrid.setData(ArrayList(displayEntries), mode, span, selected.keys.toSet())
+                useVirtualGrid() -> virtualGrid.setData(
+                    ArrayList(displayEntries),
+                    mode,
+                    span,
+                    selected.keys.toSet(),
+                    !Prefs.hideFileName && span < 5
+                )
+                else -> mediaAdapter.submit(ArrayList(displayEntries))
             }
             showEmpty(filteredRows.isEmpty())
         }
@@ -768,7 +825,19 @@ class MediaBrowserActivity : AppCompatActivity() {
                 if (b != null && b.isFallbackDir) {
                     Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
                 } else {
-                    val ms = queryAllRows()
+                    val ms = if (cached == null && mode != M_RECENT) {
+                        queryAllRowsStreaming { firstChunk ->
+                            runOnUiThread {
+                                if (allRows.isEmpty()) {
+                                    loadingView.visibility = View.GONE
+                                    allRows.addAll(firstChunk)
+                                    applyFilter()
+                                }
+                            }
+                        }
+                    } else {
+                        queryAllRows()
+                    }
                     if (ms.isEmpty() && b?.samplePath != null && Media.hasAllAccess()) {
                         val parent = File(b.samplePath).parentFile
                         if (parent != null && parent.isDirectory) {
@@ -829,6 +898,22 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
         val limit = if (mode == M_RECENT) 2000 else 0
         return Media.queryAll(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, limit)
+    }
+
+    private fun queryAllRowsStreaming(onFirstChunk: (List<MediaRow>) -> Unit): List<MediaRow> {
+        val uri = baseUri()
+        var sel: String? = null
+        var args: Array<String>? = null
+        val b = currentBucket
+        if (b != null) {
+            sel = "${MediaStore.MediaColumns.BUCKET_ID} = ?"
+            args = arrayOf(b.bucketId)
+        } else if (mode == M_DOCS) {
+            val d = Media.docSelection()
+            sel = d.first
+            args = d.second
+        }
+        return Media.queryAllStreaming(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, 240, onFirstChunk)
     }
 
     private fun showViewOptionsDialog() {
@@ -955,7 +1040,9 @@ class MediaBrowserActivity : AppCompatActivity() {
         val single = selected.size == 1
         btnActRename.isEnabled = single
         btnActRename.alpha = if (single) 1f else 0.4f
-        virtualGrid.setSelectedKeys(selected.keys.toSet())
+        val keys = selected.keys.toSet()
+        virtualGrid.setSelectedKeys(keys)
+        glGrid.setSelectedKeys(keys)
     }
 
     private fun updatePasteBar() {
@@ -1128,6 +1215,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             selectionBar.visibility = View.GONE
             updatePasteBar()
             virtualGrid.setSelectedKeys(emptySet())
+            glGrid.setSelectedKeys(emptySet())
             mediaAdapter.notifyDataSetChanged()
         }
     }

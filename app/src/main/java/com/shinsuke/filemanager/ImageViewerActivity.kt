@@ -695,7 +695,12 @@ class ImageViewerActivity : AppCompatActivity() {
     private inner class ThumbStripAdapter : RecyclerView.Adapter<ThumbVH>() {
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ThumbVH {
             val v = layoutInflater.inflate(R.layout.item_viewer_thumb, parent, false)
-            return ThumbVH(v)
+            return ThumbVH(v).apply {
+                itemView.setOnClickListener {
+                    val pos = bindingAdapterPosition
+                    if (pos != RecyclerView.NO_POSITION) jumpTo(pos)
+                }
+            }
         }
 
         override fun getItemCount(): Int = items.size
@@ -705,9 +710,13 @@ class ImageViewerActivity : AppCompatActivity() {
             val key = thumbKeyFor(item)
             holder.thumb.tag = key
             holder.border.visibility = if (position == currentPos) View.VISIBLE else View.GONE
+            val syncBmp = ThumbEngine.getCachedOrMicroSync(key)
+            if (syncBmp != null) {
+                holder.thumb.setImageBitmap(syncBmp)
+                return
+            }
             val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
-            ThumbEngine.load(this@ImageViewerActivity, key, MediaBrowserActivity.M_IMAGES, holder.thumb, uri, item.path)
-            holder.itemView.setOnClickListener { jumpTo(position) }
+            ThumbEngine.load(this@ImageViewerActivity, key, MediaBrowserActivity.M_IMAGES, holder.thumb, uri, item.path, 64)
         }
     }
 

@@ -123,7 +123,10 @@ object ThumbEngine {
     @Volatile
     private var fastScrolling = false
     val isScrolling = AtomicBoolean(false)
-    private val clearScrollingRunnable = Runnable { isScrolling.set(false) }
+    private val clearScrollingRunnable = Runnable {
+        isScrolling.set(false)
+        FmCore.thumbSetWarmPaused(false)
+    }
     private val generation = AtomicInteger(0)
     private val prefetchGen = AtomicInteger(0)
     private val warmGen = AtomicInteger(0)
@@ -160,6 +163,7 @@ object ThumbEngine {
         if (scrolling) {
             mainHandler.removeCallbacks(clearScrollingRunnable)
             isScrolling.set(true)
+            FmCore.thumbSetWarmPaused(true)
         } else {
             mainHandler.removeCallbacks(clearScrollingRunnable)
             mainHandler.postDelayed(clearScrollingRunnable, 500L)
@@ -176,6 +180,9 @@ object ThumbEngine {
 
     fun getCached(key: String): Bitmap? =
         l1Cache.get("L:$key") ?: l1Cache.get("M:$key") ?: l1Cache.get("S:$key")
+
+    fun getCachedOrMicroSync(key: String): Bitmap? =
+        getCached(key) ?: decodeMicroOnly(key)
 
     fun setFastScrolling(fast: Boolean) {
         fastScrolling = fast
@@ -380,6 +387,31 @@ object ThumbEngine {
         cancelWarmup()
         if (items.isEmpty()) return
         val wGen = warmGen.get()
+        // Phase A: Rust zero-heap EXIF batch warmup (runs in native C/Rust with no JVM allocation)
+        warmExec.execute {
+            val prevPri = Thread.currentThread().priority
+            Thread.currentThread().priority = Thread.MIN_PRIORITY
+            try {
+                val sb = StringBuilder(16384)
+                var cnt = 0
+                for ((key, path) in items) {
+                    if (wGen != warmGen.get()) return@execute
+                    sb.append(fnv1a64(key)).append('\u001f').append(path).append('\u001e')
+                    cnt++
+                    if (cnt >= 512) {
+                        FmCore.thumbWarmExifBatch(sb.toString())
+                        sb.setLength(0)
+                        cnt = 0
+                    }
+                }
+                if (cnt > 0 && wGen == warmGen.get()) {
+                    FmCore.thumbWarmExifBatch(sb.toString())
+                }
+            } finally {
+                Thread.currentThread().priority = prevPri
+            }
+        }
+        // Phase B: Kotlin SIMD fallback for items without EXIF thumbnails
         val nWorkers = 4
         val chunkSize = (items.size + nWorkers - 1) / nWorkers
         for (start in items.indices step chunkSize) {
@@ -424,6 +456,7 @@ object ThumbEngine {
 
     fun cancelWarmup() {
         warmGen.incrementAndGet()
+        FmCore.thumbWarmCancel()
     }
 
     private fun decodeOrFetch(
