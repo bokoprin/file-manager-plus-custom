@@ -105,9 +105,8 @@ pub fn decode_image(path: &str, max_dim: u32) -> Option<Vec<u8>> {
     if max_dim > 0 && (img.width() > max_dim || img.height() > max_dim) {
         img = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
     }
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let raw = rgba.into_raw();
+    let (w, h) = (img.width(), img.height());
+    let raw = img.into_rgba8().into_raw();
     let mut out = Vec::with_capacity(8 + raw.len());
     out.extend_from_slice(&w.to_le_bytes());
     out.extend_from_slice(&h.to_le_bytes());

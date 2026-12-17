@@ -79,6 +79,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
             val slotIdx = loc and 0xFF
             if (pageIdx !in pages.indices) return false
             synchronized(pageLocks[pageIdx]) {
+                if (slotToHash[pageIdx * slotsPerPage + slotIdx] != hash) return false
                 val bmp = pages[pageIdx] ?: return false
                 if (bmp.isRecycled) return false
                 val sx = (slotIdx % cols) * tileDim
@@ -140,24 +141,23 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     if (count < slotsPerPage) {
                         java.util.Arrays.fill(batchSlots, count, slotsPerPage, -1)
                     }
-                    FmCore.fillAtlasFromMmap(batchHashes, batchSlots, bmp, tileDim, hitMask)
-                }
-                if (hits > 0) {
-                    totalHits += hits
-                }
-                for (i in 0 until count) {
-                    val slotInPage = batchSlots[i]
-                    val absSlot = pageBase + slotInPage
-                    val oldHash = slotToHash[absSlot]
-                    if (oldHash != 0L) {
-                        hashToLoc.remove(oldHash, (pageIdx shl 8) or slotInPage)
-                        slotToHash[absSlot] = 0L
-                    }
-                    if (hitMask[i].toInt() != 0) {
+                    val hCnt = FmCore.fillAtlasFromMmap(batchHashes, batchSlots, bmp, tileDim, hitMask)
+                    for (i in 0 until count) {
+                        if (hitMask[i].toInt() == 0) continue
+                        val slotInPage = batchSlots[i]
+                        val absSlot = pageBase + slotInPage
+                        val oldHash = slotToHash[absSlot]
+                        if (oldHash != 0L) {
+                            hashToLoc.remove(oldHash, (pageIdx shl 8) or slotInPage)
+                        }
                         val h = batchHashes[i]
                         slotToHash[absSlot] = h
                         hashToLoc[h] = (pageIdx shl 8) or slotInPage
                     }
+                    hCnt
+                }
+                if (hits > 0) {
+                    totalHits += hits
                 }
                 idx += count
             }
@@ -326,9 +326,9 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     for (row in needDecodeBuf) {
                         val h = ThumbEngine.thumbHash(mode, row)
                         val genAtReq = w.gen
-                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok ->
+                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok, discarded ->
                             inFlightDecodes.remove(h)
-                            if (!ok && !highSpeed && dataGen.get() == genAtReq) {
+                            if (!discarded && !ok && !highSpeed && dataGen.get() == genAtReq) {
                                 failedHashes.add(h)
                             }
                             signalLoader()
@@ -672,6 +672,8 @@ class VirtualMediaGridView @JvmOverloads constructor(
         dateYmPaint.textSize = (if (compactDate) 7.5f else 10f) * density
         dateDayPaint.textSize = (if (compactDate) 12f else 18f) * density
         val maxTextW = (cs - cellGap * 2f - 4f * density).coerceAtLeast(8f)
+        val selKeys = selectedKeys
+        val hasSelection = selKeys.isNotEmpty()
 
         for (r in firstRow..lastRow) {
             val rowTop = r * rh - scrollYPos + cellGap
@@ -716,7 +718,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
                             val baseline = thumbBottom + labelBaselineOffset
                             canvas.drawText(label, 0, label.length, (left + right) * 0.5f, baseline, labelPaint)
                         }
-                        if (selectedKeys.contains(row.selectionKey)) {
+                        if (hasSelection && selKeys.contains(row.selectionKey)) {
                             canvas.drawRect(dstRect, selectOverlayPaint)
                             val cr = (cs * 0.14f).coerceIn(6f * density, 12f * density)
                             val ccx = right - cr - 3f * density

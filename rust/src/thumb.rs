@@ -238,6 +238,8 @@ impl SegmentedMmapPack {
         let mut max_slot_in_max_seg = 0usize;
         let mut used_slots = 0usize;
 
+        let mut seg_exists: [Option<bool>; MAX_SEGS] = [None; MAX_SEGS];
+
         if let Ok(idx_bytes) = fs::read(&idx_path) {
             for chunk in idx_bytes.chunks_exact(16) {
                 let h = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
@@ -245,7 +247,9 @@ impl SegmentedMmapPack {
                 let seg_id = (packed >> 32) as usize;
                 let slot_idx = (packed & 0xFFFF_FFFF) as usize;
                 if seg_id < MAX_SEGS && slot_idx < slots_per_seg {
-                    if Self::seg_path(dir, prefix, seg_id).exists() {
+                    let exists = *seg_exists[seg_id]
+                        .get_or_insert_with(|| Self::seg_path(dir, prefix, seg_id).exists());
+                    if exists {
                         if index.insert(h, seg_id, slot_idx) {
                             used_slots += 1;
                         }
@@ -275,8 +279,8 @@ impl SegmentedMmapPack {
         let seg_bytes = item_bytes * slots_per_seg;
         if let Some(ms) = max_seg_seen {
             for s in 0..=ms {
-                let p = Self::seg_path(dir, prefix, s);
-                if p.exists() {
+                if seg_exists[s] == Some(true) {
+                    let p = Self::seg_path(dir, prefix, s);
                     if let Ok(seg) = MmapSegment::open(&p, seg_bytes) {
                         let _ = segments[s].set(seg);
                     }
@@ -694,10 +698,27 @@ pub fn fill_atlas_bytes(
             out_hit_mask[i] = 0;
             continue;
         };
-        let dx_bytes = (slot % atlas_cols) * row_bytes;
-        let dy = (slot / atlas_cols) * tile_dim;
-        let max_off = (dy + tile_dim - 1) * dst_stride + dx_bytes + row_bytes;
-        if dst_stride < dx_bytes + row_bytes || max_off > dst_pixels.len() {
+        let Some(dx_bytes) = (slot % atlas_cols).checked_mul(row_bytes) else {
+            out_hit_mask[i] = 0;
+            continue;
+        };
+        let Some(dy) = (slot / atlas_cols).checked_mul(tile_dim) else {
+            out_hit_mask[i] = 0;
+            continue;
+        };
+        let Some(row_end) = dx_bytes.checked_add(row_bytes) else {
+            out_hit_mask[i] = 0;
+            continue;
+        };
+        let Some(last_row_off) = dy.checked_add(tile_dim - 1).and_then(|r| r.checked_mul(dst_stride)) else {
+            out_hit_mask[i] = 0;
+            continue;
+        };
+        let Some(max_off) = last_row_off.checked_add(row_end) else {
+            out_hit_mask[i] = 0;
+            continue;
+        };
+        if dst_stride < row_end || max_off > dst_pixels.len() {
             out_hit_mask[i] = 0;
             continue;
         }
@@ -851,9 +872,49 @@ pub fn thumb_put(key: &str, data: &[u8]) {
 }
 
 pub fn extract_exif_thumb(path: &str) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 65536];
+    extract_exif_thumb_and_ori_with_buf(path, &mut buf).map(|(t, _)| t)
+}
+
+fn parse_ifd0_orientation(tiff: &[u8]) -> u16 {
+    if tiff.len() < 8 {
+        return 1;
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return 1,
+    };
+    let r16 = |off: usize| -> Option<u16> {
+        let s = tiff.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let r32 = |off: usize| -> Option<u32> {
+        let s = tiff.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let Some(ifd0) = r32(4).map(|v| v as usize) else { return 1 };
+    let Some(cnt) = r16(ifd0).map(|v| v as usize) else { return 1 };
+    for idx in 0..cnt {
+        let Some(entry) = ifd0.checked_add(2).and_then(|b| b.checked_add(idx * 12)) else { break };
+        if r16(entry) == Some(0x0112) {
+            return r16(entry + 8).unwrap_or(1);
+        }
+    }
+    1
+}
+
+fn extract_exif_thumb_and_ori_with_buf(path: &str, buf: &mut [u8]) -> Option<(Vec<u8>, u16)> {
     let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 65536];
-    let n = f.read(&mut buf).ok()?;
+    let n = f.read(buf).ok()?;
     let data = &buf[..n];
     if data.len() < 12 || data[0] != 0xFF || data[1] != 0xD8 {
         return None;
@@ -878,7 +939,8 @@ pub fn extract_exif_thumb(path: &str) -> Option<Vec<u8>> {
         if marker == 0xE1 && seg_len >= 16 && &data[i + 4..i + 10] == b"Exif\0\0" {
             let tiff = &data[i + 10..i + 2 + seg_len];
             if let Some(thumb) = parse_ifd1_thumb(tiff) {
-                return Some(thumb);
+                let ori = parse_ifd0_orientation(tiff);
+                return Some((thumb, ori));
             }
         }
         i += 2 + seg_len;
@@ -1038,6 +1100,7 @@ pub fn thumb_warm_exif_batch_gen(items: &str, expected_gen: u64) -> i32 {
     let up = current_ultra();
     let mp = current_micro();
     let mut added: i32 = 0;
+    let mut scratch = [0u8; 65536];
     for entry in items.split(S2) {
         if entry.is_empty() {
             continue;
@@ -1062,13 +1125,12 @@ pub fn thumb_warm_exif_batch_gen(items: &str, expected_gen: u64) -> i32 {
         if has_u && has_m {
             continue;
         }
-        let Some(exif) = extract_exif_thumb(path) else {
+        let Some((exif, ori)) = extract_exif_thumb_and_ori_with_buf(path, &mut scratch) else {
             continue;
         };
         let Ok(mut img) = image::load_from_memory(&exif) else {
             continue;
         };
-        let ori = crate::img::read_exif_orientation(path);
         if ori != 1 {
             img = crate::img::apply_orientation(img, ori);
         }

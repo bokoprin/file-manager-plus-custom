@@ -64,6 +64,13 @@ object FmCore {
         directBuf: ByteBuffer,
         outHitMask: ByteArray
     ): Int
+    external fun fillDirectBufferFromMmapCount(
+        hashes: LongArray,
+        count: Int,
+        tileDim: Int,
+        directBuf: ByteBuffer,
+        outHitMask: ByteArray
+    ): Int
     external fun remoteList(conn: String, path: String): String
     external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
     external fun remoteUpload(conn: String, local: String, rpath: String): Boolean

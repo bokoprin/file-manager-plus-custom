@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
@@ -42,16 +43,23 @@ object ThumbEngine {
     private const val MICRO_DIM = 64
     private const val MICRO_BYTES = MICRO_DIM * MICRO_DIM * 2
 
+    private interface DiscardableTask : Runnable {
+        fun onDiscard()
+    }
+
     private val microPool = ArrayDeque<Bitmap>(64)
-    private val reusablePool = ArrayDeque<Bitmap>(48)
     private val ultraScratchBmp = ThreadLocal.withInitial {
         Bitmap.createBitmap(ULTRA_DIM, ULTRA_DIM, Bitmap.Config.RGB_565)
     }
+    private val ultraScratchCanvas = ThreadLocal<Canvas>()
     private val ultraScratchBuf = ThreadLocal.withInitial { ByteArray(ULTRA_BYTES) }
+    private val ultraScratchBufWrap = ThreadLocal<ByteBuffer>()
     private val microScratchBmp = ThreadLocal.withInitial {
         Bitmap.createBitmap(MICRO_DIM, MICRO_DIM, Bitmap.Config.RGB_565)
     }
+    private val microScratchCanvas = ThreadLocal<Canvas>()
     private val microScratchBuf = ThreadLocal.withInitial { ByteArray(MICRO_BYTES) }
+    private val microScratchBufWrap = ThreadLocal<ByteBuffer>()
     private val thumbPaint: Paint by lazy { Paint(Paint.FILTER_BITMAP_FLAG) }
     private val ultraRect: Rect by lazy { Rect(0, 0, ULTRA_DIM, ULTRA_DIM) }
     private val microRect: Rect by lazy { Rect(0, 0, MICRO_DIM, MICRO_DIM) }
@@ -73,7 +81,7 @@ object ThumbEngine {
         override fun offer(e: Runnable): Boolean {
             val ok = super.offerFirst(e)
             while (size > MAX_QUEUE) {
-                super.pollLast()
+                (super.pollLast() as? DiscardableTask)?.onDiscard()
             }
             return ok
         }
@@ -81,7 +89,7 @@ object ThumbEngine {
         override fun offer(e: Runnable, timeout: Long, unit: TimeUnit): Boolean {
             val ok = super.offerFirst(e, timeout, unit)
             while (size > MAX_QUEUE) {
-                super.pollLast()
+                (super.pollLast() as? DiscardableTask)?.onDiscard()
             }
             return ok
         }
@@ -89,6 +97,13 @@ object ThumbEngine {
         override fun take(): Runnable = super.takeFirst()
         override fun poll(): Runnable? = super.pollFirst()
         override fun poll(timeout: Long, unit: TimeUnit): Runnable? = super.pollFirst(timeout, unit)
+
+        override fun clear() {
+            while (true) {
+                val r = super.pollFirst() ?: break
+                (r as? DiscardableTask)?.onDiscard()
+            }
+        }
     }
 
     private val workers: ThreadPoolExecutor by lazy {
@@ -121,9 +136,23 @@ object ThumbEngine {
     fun fnv1a64(s: String): Long {
         var h = -3750763034362895579L // 0xcbf29ce484222325UL
         val prime = 1099511628211L    // 0x100000001b3UL
-        for (b in s.toByteArray(Charsets.UTF_8)) {
-            h = h xor (b.toLong() and 0xFFL)
-            h *= prime
+        val len = s.length
+        var i = 0
+        while (i < len) {
+            val c = s[i]
+            if (c.code < 0x80) {
+                h = h xor (c.code.toLong() and 0xFFL)
+                h *= prime
+                i++
+            } else {
+                // Fallback for non-ASCII UTF-8 multi-byte sequences (exact match with toByteArray(UTF_8))
+                val rest = s.substring(i).toByteArray(Charsets.UTF_8)
+                for (b in rest) {
+                    h = h xor (b.toLong() and 0xFFL)
+                    h *= prime
+                }
+                break
+            }
         }
         return if (h == 0L) 1L else h
     }
@@ -249,26 +278,6 @@ object ThumbEngine {
         return Bitmap.createBitmap(MICRO_DIM, MICRO_DIM, Bitmap.Config.RGB_565)
     }
 
-    private fun acquireReusableBitmap(w: Int, h: Int, config: Bitmap.Config): Bitmap? {
-        if (w <= 0 || h <= 0) return null
-        val bpp = if (config == Bitmap.Config.RGB_565) 2 else 4
-        val needed = w * h * bpp
-        synchronized(reusablePool) {
-            for (i in reusablePool.indices.reversed()) {
-                val b = reusablePool[i]
-                if (b.isRecycled || !b.isMutable) {
-                    reusablePool.removeAt(i)
-                    continue
-                }
-                if (b.allocationByteCount >= needed) {
-                    reusablePool.removeAt(i)
-                    return b
-                }
-            }
-        }
-        return null
-    }
-
     private fun decodeMicroOnly(key: String): Bitmap? {
         val bmp = acquireMicroBitmap()
         if (FmCore.microGetIntoBitmap(fnv1a64(key), bmp)) {
@@ -293,14 +302,23 @@ object ThumbEngine {
 
             val uBmp = ultraScratchBmp.get() ?: return false
             val uBuf = ultraScratchBuf.get() ?: return false
-            Canvas(uBmp).drawBitmap(src, crop, ultraRect, thumbPaint)
-            uBmp.copyPixelsToBuffer(ByteBuffer.wrap(uBuf))
+            val uCanvas = ultraScratchCanvas.get() ?: Canvas(uBmp).also { ultraScratchCanvas.set(it) }
+            val uWrap = ultraScratchBufWrap.get() ?: ByteBuffer.wrap(uBuf).also { ultraScratchBufWrap.set(it) }
+            val needClear = src.hasAlpha()
+            if (needClear) uCanvas.drawColor(Color.BLACK)
+            uCanvas.drawBitmap(src, crop, ultraRect, thumbPaint)
+            uWrap.clear()
+            uBmp.copyPixelsToBuffer(uWrap)
             val okU = FmCore.ultraPutHash(hash, uBuf)
 
             val mBmp = microScratchBmp.get() ?: return false
             val mBuf = microScratchBuf.get() ?: return false
-            Canvas(mBmp).drawBitmap(src, crop, microRect, thumbPaint)
-            mBmp.copyPixelsToBuffer(ByteBuffer.wrap(mBuf))
+            val mCanvas = microScratchCanvas.get() ?: Canvas(mBmp).also { microScratchCanvas.set(it) }
+            val mWrap = microScratchBufWrap.get() ?: ByteBuffer.wrap(mBuf).also { microScratchBufWrap.set(it) }
+            if (needClear) mCanvas.drawColor(Color.BLACK)
+            mCanvas.drawBitmap(src, crop, microRect, thumbPaint)
+            mWrap.clear()
+            mBmp.copyPixelsToBuffer(mWrap)
             val okM = FmCore.microPutHash(hash, mBuf)
             okU && okM
         } catch (_: Throwable) {
@@ -315,44 +333,63 @@ object ThumbEngine {
         appCtx: Context,
         mode: Int,
         row: MediaRow,
-        onDone: (Boolean) -> Unit
+        onDone: (ok: Boolean, discarded: Boolean) -> Unit
     ) {
         val id = thumbIdentity(mode, row)
         val key = id.key
         val hash = id.hash
         val uri = row.cachedUri ?: (if (row.id >= 0) Media.uriFor(row.id, mode).also { row.cachedUri = it } else null)
-        workers.execute {
-            var ok = false
-            try {
-                if (fastScrolling) return@execute
-                val packBytes = FmCore.thumbGet(key)
-                if (packBytes != null && packBytes.isNotEmpty()) {
-                    val bmp = decodePackBytes(packBytes, MICRO_DIM)
-                    if (bmp != null) {
-                        ok = saveUltraAndMicro(hash, bmp)
-                        return@execute
-                    }
+        workers.execute(object : DiscardableTask {
+            @Volatile
+            private var doneCalled = false
+
+            override fun onDiscard() {
+                if (!doneCalled) {
+                    doneCalled = true
+                    onDone(false, true)
                 }
-                if (mode == MediaBrowserActivity.M_IMAGES && row.path != null) {
-                    val exifBytes = FmCore.extractExifThumb(row.path)
-                    if (exifBytes != null && exifBytes.isNotEmpty()) {
-                        val bmp = decodePackBytes(exifBytes, MICRO_DIM)
+            }
+
+            override fun run() {
+                var ok = false
+                try {
+                    if (fastScrolling) return
+                    if ((FmCore.thumbCacheFlags(hash) and 3) == 3) {
+                        ok = true
+                        return
+                    }
+                    val packBytes = FmCore.thumbGet(key)
+                    if (packBytes != null && packBytes.isNotEmpty()) {
+                        val bmp = decodePackBytes(packBytes, MICRO_DIM)
                         if (bmp != null) {
                             ok = saveUltraAndMicro(hash, bmp)
-                            return@execute
+                            return
                         }
                     }
+                    if (mode == MediaBrowserActivity.M_IMAGES && row.path != null) {
+                        val exifBytes = FmCore.extractExifThumb(row.path)
+                        if (exifBytes != null && exifBytes.isNotEmpty()) {
+                            val bmp = decodePackBytes(exifBytes, MICRO_DIM)
+                            if (bmp != null) {
+                                ok = saveUltraAndMicro(hash, bmp)
+                                return
+                            }
+                        }
+                    }
+                    val bmp = decodeDirect(appCtx, mode, uri, row.path, MICRO_DIM)
+                    if (bmp != null) {
+                        ok = saveUltraAndMicro(hash, bmp)
+                        bmp.recycle()
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    if (!doneCalled) {
+                        doneCalled = true
+                        onDone(ok, false)
+                    }
                 }
-                val bmp = decodeDirect(appCtx, mode, uri, row.path, MICRO_DIM)
-                if (bmp != null) {
-                    ok = saveUltraAndMicro(hash, bmp)
-                    bmp.recycle()
-                }
-            } catch (_: Throwable) {
-            } finally {
-                onDone(ok)
             }
-        }
+        })
     }
 
     fun clearAllCaches() {
@@ -360,7 +397,6 @@ object ThumbEngine {
         clearPending()
         l1Cache.evictAll()
         synchronized(microPool) { microPool.clear() }
-        synchronized(reusablePool) { reusablePool.clear() }
         FmCore.thumbCacheClear()
         MediaCache.invalidateAll()
     }
@@ -395,6 +431,69 @@ object ThumbEngine {
         }
     }
 
+    fun startWarmupRows(mode: Int, rows: List<MediaRow>) {
+        cancelWarmup()
+        if (rows.isEmpty()) return
+        val wGen = warmGen.get()
+        val rustGen = FmCore.thumbWarmGeneration()
+        val nWorkers = 4.coerceAtMost(rows.size)
+        val sliceSize = (rows.size + nWorkers - 1) / nWorkers
+        for (start in rows.indices step sliceSize) {
+            val end = (start + sliceSize).coerceAtMost(rows.size)
+            val slice = rows.subList(start, end)
+            warmExec.execute {
+                val prevPri = Thread.currentThread().priority
+                Thread.currentThread().priority = Thread.MIN_PRIORITY
+                try {
+                    val sb = StringBuilder(8192)
+                    val chunkCap = 256
+                    val chunkHashes = LongArray(chunkCap)
+                    var idx = 0
+                    while (idx < slice.size && wGen == warmGen.get()) {
+                        val cEnd = (idx + chunkCap).coerceAtMost(slice.size)
+                        sb.setLength(0)
+                        var exifTodo = 0
+                        for (j in idx until cEnd) {
+                            if (wGen != warmGen.get()) return@execute
+                            val row = slice[j]
+                            val path = row.path
+                            if (path == null) {
+                                chunkHashes[j - idx] = 0L
+                                continue
+                            }
+                            val h = thumbHash(mode, row)
+                            chunkHashes[j - idx] = h
+                            if ((FmCore.thumbCacheFlags(h) and 3) != 3) {
+                                sb.append(h).append('\u0001').append(path).append('\u0002')
+                                exifTodo++
+                            }
+                        }
+                        if (exifTodo > 0 && wGen == warmGen.get()) {
+                            FmCore.thumbWarmExifBatchGen(sb.toString(), rustGen)
+                        }
+                        for (j in idx until cEnd) {
+                            while (isScrolling.get() && wGen == warmGen.get()) {
+                                Thread.sleep(60)
+                            }
+                            if (wGen != warmGen.get()) return@execute
+                            val h = chunkHashes[j - idx]
+                            if (h == 0L) continue
+                            val path = slice[j].path ?: continue
+                            if ((FmCore.thumbCacheFlags(h) and 3) == 3) continue
+                            val bmp = decodeFileSimd(path, 128) ?: continue
+                            saveUltraAndMicro(h, bmp)
+                            bmp.recycle()
+                        }
+                        FmCore.thumbFlush()
+                        idx = cEnd
+                    }
+                } finally {
+                    Thread.currentThread().priority = prevPri
+                }
+            }
+        }
+    }
+
     fun startWarmup(items: List<Pair<String, String>>) {
         cancelWarmup()
         if (items.isEmpty()) return
@@ -411,6 +510,7 @@ object ThumbEngine {
                 try {
                     val sb = StringBuilder(8192)
                     val chunkCap = 256
+                    val chunkHashes = LongArray(chunkCap)
                     var idx = 0
                     while (idx < slice.size && wGen == warmGen.get()) {
                         val cEnd = (idx + chunkCap).coerceAtMost(slice.size)
@@ -420,8 +520,9 @@ object ThumbEngine {
                             if (wGen != warmGen.get()) return@execute
                             val (key, path) = slice[j]
                             val h = fnv1a64(key)
+                            chunkHashes[j - idx] = h
                             if ((FmCore.thumbCacheFlags(h) and 3) != 3) {
-                                sb.append(h).append('\u001f').append(path).append('\u001e')
+                                sb.append(h).append('\u0001').append(path).append('\u0002')
                                 exifTodo++
                             }
                         }
@@ -433,8 +534,8 @@ object ThumbEngine {
                                 Thread.sleep(60)
                             }
                             if (wGen != warmGen.get()) return@execute
-                            val (key, path) = slice[j]
-                            val h = fnv1a64(key)
+                            val h = chunkHashes[j - idx]
+                            val path = slice[j].second
                             if ((FmCore.thumbCacheFlags(h) and 3) == 3) continue
                             val bmp = decodeFileSimd(path, 128) ?: continue
                             saveUltraAndMicro(h, bmp)
@@ -513,31 +614,17 @@ object ThumbEngine {
 
     private fun decodePackBytes(bytes: ByteArray, targetSize: Int): Bitmap? {
         return try {
-            val sample = if (targetSize <= 80) 2 else 1
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            val w = (bounds.outWidth / sample).coerceAtLeast(1)
-            val h = (bounds.outHeight / sample).coerceAtLeast(1)
             val opts = BitmapFactory.Options().apply {
-                inSampleSize = sample
+                inSampleSize = if (targetSize <= 80) 2 else 1
                 inPreferredConfig = Bitmap.Config.RGB_565
-                inMutable = true
-                inBitmap = acquireReusableBitmap(w, h, Bitmap.Config.RGB_565)
             }
-            try {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            } catch (_: IllegalArgumentException) {
-                opts.inBitmap = null
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (_: Throwable) {
             null
         }
     }
 
     private fun decodeFileSimd(path: String, targetSize: Int): Bitmap? {
-        val f = File(path)
-        if (!f.canRead()) return null
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
@@ -614,7 +701,7 @@ object ThumbEngine {
         }
     }
 
-    private fun applyExifIfNeeded(path: String, bmp: Bitmap): Bitmap {
+    internal fun applyExifIfNeeded(path: String, bmp: Bitmap): Bitmap {
         if (!mayHaveExif(path)) return bmp
         return try {
             val exif = ExifInterface(path)

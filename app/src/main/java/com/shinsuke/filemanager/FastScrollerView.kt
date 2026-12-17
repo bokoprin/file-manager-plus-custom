@@ -66,8 +66,16 @@ class FastScrollerView @JvmOverloads constructor(
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
         textAlign = Paint.Align.CENTER
     }
+    private val textMetrics = Paint.FontMetrics().also { textPaint.getFontMetrics(it) }
+    private val textLineH = textPaint.fontSpacing
     private val rect = RectF()
     private val handleBmp: Bitmap by lazy { buildHandleBitmap() }
+
+    private var cachedLabelText = ""
+    private var cachedMaxBubbleW = -1f
+    private var cachedBubbleW = 0f
+    private var cachedBubbleH = 0f
+    private var cachedEllipsizedLines: List<CharSequence> = emptyList()
 
     private val hideRunnable = Runnable {
         if (!dragging) {
@@ -246,22 +254,28 @@ class FastScrollerView @JvmOverloads constructor(
 
         // Bubble label while dragging
         if (dragging && currentLabel.isNotEmpty()) {
-            val lines = currentLabel.split('\n')
             val padX = 14f * density
             val padY = 9f * density
             val maxBubbleW = (left - bubbleGap - 8f * density).coerceAtLeast(48f * density)
-            val maxTextW = (maxBubbleW - padX * 2f).coerceAtLeast(24f * density)
-            var maxW = 0f
-            val ellipsized = ArrayList<CharSequence>(lines.size)
-            for (l in lines) {
-                val el = TextUtils.ellipsize(l, textPaint, maxTextW, TextUtils.TruncateAt.END)
-                ellipsized.add(el)
-                val w = textPaint.measureText(el, 0, el.length)
-                if (w > maxW) maxW = w
+            if (currentLabel != cachedLabelText || maxBubbleW != cachedMaxBubbleW) {
+                cachedLabelText = currentLabel
+                cachedMaxBubbleW = maxBubbleW
+                val lines = currentLabel.split('\n')
+                val maxTextW = (maxBubbleW - padX * 2f).coerceAtLeast(24f * density)
+                var maxW = 0f
+                val ellipsized = ArrayList<CharSequence>(lines.size)
+                for (l in lines) {
+                    val el = TextUtils.ellipsize(l, textPaint, maxTextW, TextUtils.TruncateAt.END)
+                    ellipsized.add(el)
+                    val w = textPaint.measureText(el, 0, el.length)
+                    if (w > maxW) maxW = w
+                }
+                cachedEllipsizedLines = ellipsized
+                cachedBubbleW = (maxW + padX * 2f).coerceAtMost(maxBubbleW)
+                cachedBubbleH = textLineH * ellipsized.size + padY * 2f
             }
-            val lineH = textPaint.fontSpacing
-            val bw = (maxW + padX * 2f).coerceAtMost(maxBubbleW)
-            val bh = lineH * ellipsized.size + padY * 2f
+            val bw = cachedBubbleW
+            val bh = cachedBubbleH
             val bRight = left - bubbleGap
             val bLeft = (bRight - bw).coerceAtLeast(8f * density)
             val bTop = (cy - bh / 2f).coerceIn(8f * density, (height - bh - 8f * density).coerceAtLeast(8f * density))
@@ -269,12 +283,13 @@ class FastScrollerView @JvmOverloads constructor(
             val br = 12f * density
             canvas.drawRoundRect(rect, br, br, bubblePaint)
 
-            val fm = textPaint.fontMetrics
-            var ty = bTop + padY - fm.ascent
+            var ty = bTop + padY - textMetrics.ascent
             val textCx = bLeft + bw / 2f
-            for (el in ellipsized) {
+            val ellipsized = cachedEllipsizedLines
+            for (i in ellipsized.indices) {
+                val el = ellipsized[i]
                 canvas.drawText(el, 0, el.length, textCx, ty, textPaint)
-                ty += lineH
+                ty += textLineH
             }
         }
     }
@@ -371,7 +386,7 @@ class FastScrollerView @JvmOverloads constructor(
                 scrollFramePosted = true
                 postOnAnimation(scrollApplyRunnable)
             }
+            currentLabel = labelProvider?.invoke(snappedPos) ?: "${snappedPos + 1} / $count"
         }
-        currentLabel = labelProvider?.invoke(snappedPos) ?: "${snappedPos + 1} / $count"
     }
 }

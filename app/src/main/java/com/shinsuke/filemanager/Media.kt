@@ -34,8 +34,14 @@ data class MediaRow(
     @Transient
     var cachedUri: Uri? = null
 
+    @Volatile
+    @Transient
+    private var cachedSelectionKey: String? = null
+
     val selectionKey: String
-        get() = if (id >= 0) "id:$id" else "p:${path ?: name}"
+        get() = cachedSelectionKey ?: (if (id >= 0) "id:$id" else "p:${path ?: name}").also {
+            cachedSelectionKey = it
+        }
 }
 
 data class MediaBucket(
@@ -100,13 +106,26 @@ object Media {
         args: Array<String>?,
         sortCol: String,
         sortDesc: Boolean,
-        maxLimit: Int = 0
+        maxLimit: Int = 0,
+        cancelSignal: CancellationSignal? = null
     ): List<MediaRow> {
         val out = ArrayList<MediaRow>()
         try {
             val dir = if (sortDesc) "DESC" else "ASC"
-            ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir")?.use { c ->
+            val cursor = if (Build.VERSION.SDK_INT >= 30 && maxLimit > 0) {
+                val bundle = Bundle().apply {
+                    if (selection != null) putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    if (args != null) putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "$sortCol $dir")
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, maxLimit)
+                }
+                ctx.contentResolver.query(uri, cols, bundle, cancelSignal)
+            } else {
+                ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir", cancelSignal)
+            }
+            cursor?.use { c ->
                 while (c.moveToNext()) {
+                    if (cancelSignal?.isCanceled == true) break
                     val mtime = normTime(c.getLong(3))
                     val path = c.getString(5)
                     val name = c.getString(1) ?: path?.let { File(it).name } ?: ""
@@ -234,14 +253,16 @@ object Media {
                     proj,
                     null,
                     null,
-                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                    null
                 )?.use { c ->
                     while (c.moveToNext()) {
                         val id = c.getLong(0)
                         val path = c.getString(5)
-                        val parentFile = path?.let { File(it).parentFile }
-                        val bid = c.getString(1) ?: parentFile?.absolutePath ?: "0"
-                        val bname = c.getString(2) ?: parentFile?.name ?: "内部ストレージ"
+                        val rawBid = c.getString(1)
+                        val rawBname = c.getString(2)
+                        val parentFile = if (rawBid == null || rawBname == null) path?.let { File(it).parentFile } else null
+                        val bid = rawBid ?: parentFile?.absolutePath ?: "0"
+                        val bname = rawBname ?: parentFile?.name ?: "内部ストレージ"
                         val size = c.getLong(3)
                         val mtime = normTime(c.getLong(4))
                         val acc = map[bid]

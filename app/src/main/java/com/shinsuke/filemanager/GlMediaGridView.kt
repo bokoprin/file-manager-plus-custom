@@ -46,6 +46,7 @@ class GlMediaGridView @JvmOverloads constructor(
     private class UploadJob {
         var tileDim = 0
         var count = 0
+        var nextIndex = 0
         var epoch = 0
         var seq = 0
         val layers = IntArray(BATCH_MAX)
@@ -59,9 +60,23 @@ class GlMediaGridView @JvmOverloads constructor(
     private class LayerPool(private var capacity: Int) {
         private var slotToHash = LongArray(capacity)
         private var inFlight = BooleanArray(capacity)
+        private var freeStack = IntArray(capacity)
+        private var freeTop = 0
         private val hashToLayer = ConcurrentHashMap<Long, Int>(capacity)
+        private val pendingHashes = ConcurrentHashMap.newKeySet<Long>(capacity)
         private var cursor = 0
         private var poolEpoch = 0
+
+        init {
+            resetFreeStack()
+        }
+
+        private fun resetFreeStack() {
+            freeTop = capacity
+            for (i in 0 until capacity) {
+                freeStack[i] = capacity - 1 - i
+            }
+        }
 
         @Synchronized
         fun setCapacity(newCap: Int, newEpoch: Int) {
@@ -70,11 +85,14 @@ class GlMediaGridView @JvmOverloads constructor(
             if (slotToHash.size != capacity) {
                 slotToHash = LongArray(capacity)
                 inFlight = BooleanArray(capacity)
+                freeStack = IntArray(capacity)
             } else {
                 slotToHash.fill(0L)
                 inFlight.fill(false)
             }
             hashToLayer.clear()
+            pendingHashes.clear()
+            resetFreeStack()
             cursor = 0
         }
 
@@ -82,8 +100,10 @@ class GlMediaGridView @JvmOverloads constructor(
         fun clear() {
             poolEpoch++
             hashToLayer.clear()
+            pendingHashes.clear()
             slotToHash.fill(0L)
             inFlight.fill(false)
+            resetFreeStack()
             cursor = 0
         }
 
@@ -91,15 +111,17 @@ class GlMediaGridView @JvmOverloads constructor(
 
         fun contains(hash: Long): Boolean = hashToLayer.containsKey(hash)
 
+        fun isPending(hash: Long): Boolean = pendingHashes.contains(hash)
+
         @Synchronized
         fun reserveLayers(expectedEpoch: Int, count: Int, outLayers: IntArray): Int {
             if (expectedEpoch != poolEpoch) return 0
             var filled = 0
-            for (s in 0 until capacity) {
+            while (filled < count && freeTop > 0) {
+                val s = freeStack[--freeTop]
                 if (slotToHash[s] == 0L && !inFlight[s]) {
                     inFlight[s] = true
                     outLayers[filled++] = s
-                    if (filled == count) return filled
                 }
             }
             var scanned = 0
@@ -120,30 +142,50 @@ class GlMediaGridView @JvmOverloads constructor(
         }
 
         @Synchronized
-        fun releaseLayers(expectedEpoch: Int, layers: IntArray, count: Int) {
+        fun markPending(expectedEpoch: Int, hashes: LongArray, hitMask: ByteArray, count: Int) {
             if (expectedEpoch != poolEpoch) return
             for (i in 0 until count) {
-                val layer = layers[i]
-                if (layer in 0 until capacity) {
-                    inFlight[layer] = false
+                if (hitMask[i].toInt() != 0) {
+                    pendingHashes.add(hashes[i])
                 }
             }
         }
 
         @Synchronized
-        fun commitHits(expectedEpoch: Int, hashes: LongArray, layers: IntArray, hitMask: ByteArray, count: Int) {
+        fun releaseLayers(expectedEpoch: Int, hashes: LongArray, layers: IntArray, startIndex: Int, count: Int) {
             if (expectedEpoch != poolEpoch) return
-            for (i in 0 until count) {
+            for (i in startIndex until count) {
+                pendingHashes.remove(hashes[i])
+                val layer = layers[i]
+                if (layer in 0 until capacity) {
+                    inFlight[layer] = false
+                    if (slotToHash[layer] == 0L && freeTop < capacity) {
+                        freeStack[freeTop++] = layer
+                    }
+                }
+            }
+        }
+
+        @Synchronized
+        fun commitHits(expectedEpoch: Int, hashes: LongArray, layers: IntArray, hitMask: ByteArray, startIndex: Int, count: Int) {
+            if (expectedEpoch != poolEpoch) return
+            for (i in startIndex until count) {
+                val h = hashes[i]
+                pendingHashes.remove(h)
                 val layer = layers[i]
                 if (layer !in 0 until capacity) continue
                 inFlight[layer] = false
-                if (hitMask[i].toInt() == 0) continue
+                if (hitMask[i].toInt() == 0) {
+                    if (slotToHash[layer] == 0L && freeTop < capacity) {
+                        freeStack[freeTop++] = layer
+                    }
+                    continue
+                }
                 val old = slotToHash[layer]
                 if (old != 0L) {
                     hashToLayer.remove(old, layer)
                     slotToHash[layer] = 0L
                 }
-                val h = hashes[i]
                 slotToHash[layer] = h
                 hashToLayer[h] = layer
             }
@@ -192,10 +234,10 @@ class GlMediaGridView @JvmOverloads constructor(
 
     private val dataGen = AtomicInteger(0)
     private val glEpoch = AtomicInteger(0)
+    private val attachGen = AtomicInteger(0)
     private val windowSeq = AtomicInteger(0)
     private val windowRef = AtomicReference<VisibleWindow?>(null)
     private val wakeSem = Semaphore(1)
-    private val destroyed = AtomicBoolean(false)
     private val inFlightDecodes = ConcurrentHashMap.newKeySet<Long>()
     private val failedHashes = ConcurrentHashMap.newKeySet<Long>()
 
@@ -206,26 +248,32 @@ class GlMediaGridView @JvmOverloads constructor(
         repeat(12) { add(UploadJob()) }
     }
 
-    private val needBuf = ArrayList<Long>(512)
-    private val needDecodeBuf = ArrayList<MediaRow>(64)
+    private val decodeWakeScheduled = AtomicBoolean(false)
+    private val decodeWakeRunnable = Runnable {
+        decodeWakeScheduled.set(false)
+        signalLoader()
+        if (rendererAttached) requestRender()
+    }
 
     private var loaderThread: Thread? = null
 
     private fun startLoaderIfNeeded() {
+        val myAttachGen = attachGen.get()
         val cur = loaderThread
-        if (cur != null && cur.isAlive && !destroyed.get()) return
-        destroyed.set(false)
+        if (cur != null && cur.isAlive) return
         val appCtx = context.applicationContext
-        val tmpLayers = IntArray(BATCH_MAX)
         val t = Thread({
-            while (!destroyed.get()) {
+            val tmpLayers = IntArray(BATCH_MAX)
+            val needBuf = ArrayList<Long>(512)
+            val needDecodeBuf = ArrayList<MediaRow>(256)
+            while (attachGen.get() == myAttachGen && !Thread.currentThread().isInterrupted) {
                 try {
                     wakeSem.acquire()
                     wakeSem.drainPermits()
                 } catch (_: InterruptedException) {
                     break
                 }
-                if (destroyed.get()) break
+                if (attachGen.get() != myAttachGen) break
                 if (glState != GlState.READY) continue
                 val w = windowRef.get() ?: continue
                 val snapshot = entries
@@ -249,74 +297,106 @@ class GlMediaGridView @JvmOverloads constructor(
 
                 needBuf.clear()
                 for (i in visStart..visEnd) {
-                    if (w.gen != dataGen.get() || glState != GlState.READY) break
+                    if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
-                    if (!tier0Layers.contains(h) && !tier1Layers.contains(h)) needBuf.add(h)
+                    if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
+                        !tier1Layers.contains(h) && !tier1Layers.isPending(h)
+                    ) {
+                        needBuf.add(h)
+                    }
                 }
                 if (w.dir >= 0) {
                     for (i in (visEnd + 1)..to) {
-                        if (w.gen != dataGen.get() || glState != GlState.READY) break
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier0Layers.contains(h) && !tier1Layers.contains(h)) needBuf.add(h)
+                        if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
+                            !tier1Layers.contains(h) && !tier1Layers.isPending(h)
+                        ) {
+                            needBuf.add(h)
+                        }
                     }
                     for (i in (visStart - 1) downTo from) {
-                        if (w.gen != dataGen.get() || glState != GlState.READY) break
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier0Layers.contains(h) && !tier1Layers.contains(h)) needBuf.add(h)
+                        if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
+                            !tier1Layers.contains(h) && !tier1Layers.isPending(h)
+                        ) {
+                            needBuf.add(h)
+                        }
                     }
                 } else {
                     for (i in (visStart - 1) downTo from) {
-                        if (w.gen != dataGen.get() || glState != GlState.READY) break
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier0Layers.contains(h) && !tier1Layers.contains(h)) needBuf.add(h)
+                        if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
+                            !tier1Layers.contains(h) && !tier1Layers.isPending(h)
+                        ) {
+                            needBuf.add(h)
+                        }
                     }
                     for (i in (visEnd + 1)..to) {
-                        if (w.gen != dataGen.get() || glState != GlState.READY) break
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier0Layers.contains(h) && !tier1Layers.contains(h)) needBuf.add(h)
+                        if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
+                            !tier1Layers.contains(h) && !tier1Layers.isPending(h)
+                        ) {
+                            needBuf.add(h)
+                        }
                     }
                 }
-                if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY) {
+                if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY && attachGen.get() == myAttachGen) {
                     enqueueMmapBatches(ULTRA_DIM, tier0Layers, needBuf, tmpLayers, epoch, w.seq)
                 }
 
-                if (!w.highSpeed && w.gen == dataGen.get() && glState == GlState.READY) {
+                if (!w.highSpeed && w.gen == dataGen.get() && glState == GlState.READY && attachGen.get() == myAttachGen) {
                     val visFrom = w.firstIdx.coerceAtLeast(0)
                     val visTo = (w.lastIdx + span * 2).coerceAtMost(snapshot.size - 1)
                     needBuf.clear()
                     needDecodeBuf.clear()
                     for (i in visFrom..visTo) {
-                        if (w.gen != dataGen.get() || glState != GlState.READY) break
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier1Layers.contains(h)) needBuf.add(h)
+                        if (!tier1Layers.contains(h) && !tier1Layers.isPending(h)) {
+                            needBuf.add(h)
+                        }
                     }
-                    if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY) {
+                    if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY && attachGen.get() == myAttachGen) {
                         enqueueMmapBatches(MICRO_DIM, tier1Layers, needBuf, tmpLayers, epoch, w.seq)
                     }
                     for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
-                        if (w.gen != dataGen.get() || glState != GlState.READY) break
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier1Layers.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
+                        if (!tier1Layers.contains(h) && !tier1Layers.isPending(h) &&
+                            !failedHashes.contains(h) && inFlightDecodes.add(h)
+                        ) {
                             needDecodeBuf.add(item.row)
-                            if (needDecodeBuf.size >= 64) break
+                            if (needDecodeBuf.size >= 256) break
                         }
                     }
-                    for (row in needDecodeBuf) {
+                    // Submit in reverse order because ThumbEngine.workers uses a LIFO queue:
+                    // the top-most visible items end up at the head of the queue.
+                    for (idx in needDecodeBuf.lastIndex downTo 0) {
+                        val row = needDecodeBuf[idx]
                         val h = ThumbEngine.thumbHash(mode, row)
                         val genAtReq = w.gen
-                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok ->
+                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok, discarded ->
                             inFlightDecodes.remove(h)
-                            if (!ok && !highSpeed && dataGen.get() == genAtReq) {
+                            if (attachGen.get() != myAttachGen) return@decodeAndCacheForAtlas
+                            if (!discarded && !ok && !highSpeed && dataGen.get() == genAtReq) {
                                 failedHashes.add(h)
                             }
-                            signalLoader()
+                            if (decodeWakeScheduled.compareAndSet(false, true)) {
+                                if (!postDelayed(decodeWakeRunnable, 24L)) {
+                                    decodeWakeScheduled.set(false)
+                                }
+                            }
                         }
                     }
                 }
@@ -363,15 +443,10 @@ class GlMediaGridView @JvmOverloads constructor(
             for (i in 0 until count) job.hashes[i] = hashes[idx + i]
             job.buf.clear()
 
-            val hArr = if (count == BATCH_MAX) job.hashes else job.hashes.copyOf(count)
-            val mArr = if (count == BATCH_MAX) job.hitMask else ByteArray(count)
-            val hits = FmCore.fillDirectBufferFromMmap(hArr, tileDim, job.buf, mArr)
+            val hits = FmCore.fillDirectBufferFromMmapCount(job.hashes, count, tileDim, job.buf, job.hitMask)
             if (glEpoch.get() != epoch) {
                 freeJobs.offer(job)
                 break
-            }
-            if (count < BATCH_MAX) {
-                System.arraycopy(mArr, 0, job.hitMask, 0, count)
             }
             if (hits <= 0) {
                 freeJobs.offer(job)
@@ -384,8 +459,10 @@ class GlMediaGridView @JvmOverloads constructor(
                 break
             }
             assignLayers(job.hitMask, job.layers, tmpLayers, count, reserved)
+            pool.markPending(epoch, job.hashes, job.hitMask, count)
             job.tileDim = tileDim
             job.count = count
+            job.nextIndex = 0
             job.epoch = epoch
             job.seq = seq
             uploadQueue.offer(job)
@@ -408,6 +485,7 @@ class GlMediaGridView @JvmOverloads constructor(
         private var viewW = 1
         private var viewH = 1
         private var perfLastLogNs = 0L
+        private var pendingJob: UploadJob? = null
         private val syncHashes = LongArray(SYNC_BATCH_MAX)
         private val syncHitMask = ByteArray(SYNC_BATCH_MAX)
         private val syncLayers = IntArray(SYNC_BATCH_MAX)
@@ -457,8 +535,14 @@ class GlMediaGridView @JvmOverloads constructor(
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             glState = GlState.INIT
+            pendingJob?.let { j ->
+                j.buf.clear()
+                freeJobs.offer(j)
+                pendingJob = null
+            }
             while (true) {
                 val job = uploadQueue.poll() ?: break
+                job.buf.clear()
                 freeJobs.offer(job)
             }
 
@@ -683,12 +767,7 @@ class GlMediaGridView @JvmOverloads constructor(
                 }
                 if (needSync > 0) {
                     syncBuf.clear()
-                    val hArr = if (needSync == SYNC_BATCH_MAX) syncHashes else syncHashes.copyOf(needSync)
-                    val mArr = if (needSync == SYNC_BATCH_MAX) syncHitMask else ByteArray(needSync)
-                    val hits = FmCore.fillDirectBufferFromMmap(hArr, ULTRA_DIM, syncBuf, mArr)
-                    if (needSync < SYNC_BATCH_MAX) {
-                        System.arraycopy(mArr, 0, syncHitMask, 0, needSync)
-                    }
+                    val hits = FmCore.fillDirectBufferFromMmapCount(syncHashes, needSync, ULTRA_DIM, syncBuf, syncHitMask)
                     if (hits > 0) {
                         val reserved = tier0Layers.reserveLayers(curEpoch, hits, syncTmpLayers)
                         assignLayers(syncHitMask, syncLayers, syncTmpLayers, needSync, reserved)
@@ -721,7 +800,7 @@ class GlMediaGridView @JvmOverloads constructor(
                             syncUploaded++
                             uploadedTiles++
                         }
-                        tier0Layers.commitHits(curEpoch, syncHashes, syncLayers, syncHitMask, needSync)
+                        tier0Layers.commitHits(curEpoch, syncHashes, syncLayers, syncHitMask, 0, needSync)
                         syncBuf.clear()
                     }
                 }
@@ -733,7 +812,8 @@ class GlMediaGridView @JvmOverloads constructor(
             val curSeq = windowSeq.get()
             val isFast = highSpeed
             while (true) {
-                val peeked = uploadQueue.peek() ?: break
+                val curPending = pendingJob
+                val peeked = curPending ?: uploadQueue.peek() ?: break
                 val isStale = peeked.epoch != curEpoch || (isFast && peeked.seq < curSeq - 1)
                 if (!isStale && (uploadedTiles >= MAX_UPLOADS_PER_FRAME ||
                         (uploadedTiles > 0 && System.nanoTime() >= deadlineNs))
@@ -741,14 +821,20 @@ class GlMediaGridView @JvmOverloads constructor(
                     needMoreRender = true
                     break
                 }
-                val job = uploadQueue.poll() ?: break
+                val job = if (curPending != null) {
+                    pendingJob = null
+                    curPending
+                } else {
+                    uploadQueue.poll() ?: break
+                }
                 val isUltra = job.tileDim == ULTRA_DIM
                 val pool = if (isUltra) tier0Layers else tier1Layers
                 if (job.epoch == curEpoch && !(isFast && job.seq < curSeq - 1)) {
                     val texId = if (isUltra) texUltra else texMicro
                     val itemBytes = job.tileDim * job.tileDim * 2
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, texId)
-                    for (i in 0 until job.count) {
+                    var pausedAt = -1
+                    for (i in job.nextIndex until job.count) {
                         if (job.hitMask[i].toInt() == 0 || job.layers[i] < 0) continue
                         if (pool.contains(job.hashes[i])) {
                             job.hitMask[i] = 0
@@ -757,7 +843,7 @@ class GlMediaGridView @JvmOverloads constructor(
                         if (uploadedTiles >= MAX_UPLOADS_PER_FRAME ||
                             (uploadedTiles > 0 && System.nanoTime() >= deadlineNs)
                         ) {
-                            for (j in i until job.count) job.hitMask[j] = 0
+                            pausedAt = i
                             needMoreRender = true
                             break
                         }
@@ -778,14 +864,22 @@ class GlMediaGridView @JvmOverloads constructor(
                         )
                         uploadedTiles++
                     }
-                    pool.commitHits(curEpoch, job.hashes, job.layers, job.hitMask, job.count)
+                    if (pausedAt >= 0) {
+                        pool.commitHits(curEpoch, job.hashes, job.layers, job.hitMask, job.nextIndex, pausedAt)
+                        job.nextIndex = pausedAt
+                        pendingJob = job
+                        break
+                    } else {
+                        pool.commitHits(curEpoch, job.hashes, job.layers, job.hitMask, job.nextIndex, job.count)
+                    }
                 } else {
-                    pool.releaseLayers(job.epoch, job.layers, job.count)
+                    pool.releaseLayers(job.epoch, job.hashes, job.layers, job.nextIndex, job.count)
                 }
                 job.buf.clear()
+                job.nextIndex = 0
                 freeJobs.offer(job)
             }
-            if (needMoreRender || uploadQueue.isNotEmpty()) {
+            if (needMoreRender || pendingJob != null || uploadQueue.isNotEmpty()) {
                 requestRender()
             }
             val tAfterUploadNs = if (perfOn) System.nanoTime() else 0L
@@ -798,6 +892,8 @@ class GlMediaGridView @JvmOverloads constructor(
             var hitTier0 = 0
             var missCount = 0
             val w = cs - cellGap * 2f
+            val selKeys = selectedKeys
+            val hasSelection = selKeys.isNotEmpty()
             for (r in firstRow..lastRow) {
                 val y = r * cs + cellGap
                 for (c in 0 until sp) {
@@ -823,7 +919,7 @@ class GlMediaGridView @JvmOverloads constructor(
                             missCount++
                         }
                     }
-                    if (selectedKeys.contains(row.selectionKey)) tierMode = tierMode or 4
+                    if (hasSelection && selKeys.contains(row.selectionKey)) tierMode = tierMode or 4
 
                     val base = instCount * FLOATS_PER_INSTANCE
                     instanceFloats[base] = padH + c * cs + cellGap
@@ -1144,13 +1240,16 @@ class GlMediaGridView @JvmOverloads constructor(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        attachGen.incrementAndGet()
         startLoaderIfNeeded()
         updateVisibleWindow()
     }
 
     override fun onDetachedFromWindow() {
+        attachGen.incrementAndGet()
+        removeCallbacks(decodeWakeRunnable)
+        decodeWakeScheduled.set(false)
         setHighSpeedMode(false)
-        destroyed.set(true)
         wakeSem.release()
         loaderThread?.interrupt()
         loaderThread = null

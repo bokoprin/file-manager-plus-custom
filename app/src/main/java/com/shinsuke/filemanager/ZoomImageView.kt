@@ -78,6 +78,8 @@ class ZoomImageView @JvmOverloads constructor(
         fitImage()
     }
 
+    fun isZoomed(): Boolean = curScale > 1.02f
+
     private fun fitImage() {
         val d = drawable ?: return
         val vw = width.toFloat()

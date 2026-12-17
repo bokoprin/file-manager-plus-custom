@@ -1,5 +1,6 @@
 package com.shinsuke.filemanager
 
+import android.app.RecoverableSecurityException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -10,10 +11,16 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.LruCache
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -27,10 +34,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class ViewerItem(
     val id: Long,
@@ -40,7 +49,10 @@ data class ViewerItem(
     val size: Long,
     val mtime: Long,
     val mime: String?
-)
+) {
+    @Transient
+    var cachedThumbKey: String? = null
+}
 
 object ViewerSession {
     val items = ArrayList<ViewerItem>()
@@ -49,6 +61,11 @@ object ViewerSession {
 
 class ImageViewerActivity : AppCompatActivity() {
 
+    private companion object {
+        const val PAYLOAD_STATE = "state"
+    }
+
+    private lateinit var rootView: View
     private lateinit var pager: RecyclerView
     private lateinit var layoutMgr: LinearLayoutManager
     private lateinit var adapter: ViewerAdapter
@@ -58,17 +75,37 @@ class ImageViewerActivity : AppCompatActivity() {
     private lateinit var thumbAdapter: ThumbStripAdapter
     private lateinit var topBar: View
     private lateinit var bottomBar: View
+    private lateinit var normalActions: View
+    private lateinit var selectionActions: View
+    private lateinit var tvScrubCounter: TextView
     private lateinit var tvTitle: TextView
     private lateinit var tvCounter: TextView
     private lateinit var tvInfo: TextView
 
     private val items = ArrayList<ViewerItem>()
+    private val selectedItems = LinkedHashMap<String, ViewerItem>()
     private var currentPos = 0
     private var barsVisible = true
     private var maxDim = 2048
-    private var draggingStrip = false
+    @Volatile private var draggingStrip = false
+    @Volatile private var hiddenScrubbing = false
     private var lastDir = 0
     private var scrubStepCount = 0
+    private val scrubGeneration = AtomicLong(0L)
+    private val infoGen = AtomicInteger(0)
+
+    // Gesture arbitration state for bottom fullscreen scrub
+    private var scrubCandidate = false
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var scrubDownX = 0f
+    private var scrubDownY = 0f
+    private var scrubStartPos = 0
+    private var scrubZoneHeightPx = 0f
+    private var touchSlopPx = 0f
+    private var scrubBaseStepPx = 1f
+
+    private var pendingDeleteKeys: Set<String> = emptySet()
+    private var isDeleting = false
 
     private val viewerLifoQueue = object : LinkedBlockingDeque<Runnable>() {
         override fun offer(e: Runnable): Boolean = super.offerFirst(e)
@@ -80,6 +117,7 @@ class ImageViewerActivity : AppCompatActivity() {
     }
     private val viewerExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, viewerLifoQueue)
     private val viewerGen = AtomicInteger(0)
+    private val inFlightFull = ConcurrentHashMap.newKeySet<String>()
 
     private val midLifoQueue = object : LinkedBlockingDeque<Runnable>() {
         override fun offer(e: Runnable): Boolean = super.offerFirst(e)
@@ -99,12 +137,33 @@ class ImageViewerActivity : AppCompatActivity() {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
 
+    private val deleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        isDeleting = false
+        val keys = pendingDeleteKeys
+        pendingDeleteKeys = emptySet()
+        if (res.resultCode == RESULT_OK && keys.isNotEmpty()) {
+            applyDeletedKeys(keys)
+        }
+    }
+
+    private val backCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            clearSelection()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_image_viewer)
+        onBackPressedDispatcher.addCallback(this, backCallback)
 
         val dm = resources.displayMetrics
         maxDim = maxOf(dm.widthPixels, dm.heightPixels, 1920).coerceAtMost(2560)
+        scrubZoneHeightPx = 104f * dm.density
+        touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        scrubBaseStepPx = (16f * dm.density).coerceAtLeast(1f)
 
         items.addAll(ViewerSession.items)
         if (items.isEmpty()) {
@@ -114,8 +173,12 @@ class ImageViewerActivity : AppCompatActivity() {
         val restoredPos = savedInstanceState?.getInt("viewer_pos", ViewerSession.startIndex) ?: ViewerSession.startIndex
         currentPos = restoredPos.coerceIn(0, items.size - 1)
 
+        rootView = findViewById(android.R.id.content)
         topBar = findViewById(R.id.topBar)
         bottomBar = findViewById(R.id.bottomBar)
+        normalActions = findViewById(R.id.normalActions)
+        selectionActions = findViewById(R.id.selectionActions)
+        tvScrubCounter = findViewById(R.id.tvScrubCounter)
         tvTitle = findViewById(R.id.tvTitle)
         tvCounter = findViewById(R.id.tvCounter)
         tvInfo = findViewById(R.id.tvInfo)
@@ -152,8 +215,8 @@ class ImageViewerActivity : AppCompatActivity() {
                         currentPos = pos
                         updateOverlayInfo()
                         prefetchAround(pos, lastDir)
-                        thumbAdapter.notifyItemChanged(old)
-                        thumbAdapter.notifyItemChanged(pos)
+                        thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
+                        thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
                         scrollThumbToCenter(pos, smooth = true)
                     }
                 }
@@ -169,41 +232,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     clearFullDecodeQueue()
                     showScrubPreview(currentPos)
                 } else if (!draggingStrip && wasDragging) {
-                    clearFullDecodeQueue()
-                    val pos = currentPos
-                    layoutMgr.scrollToPositionWithOffset(pos, 0)
-                    val item = items.getOrNull(pos)
-                    if (item != null) {
-                        val fKey = keyFor(item)
-                        val cached = fullCache.get(fKey)
-                        if (cached != null) {
-                            scrubPreview.setImageBitmap(cached)
-                            adapter.notifyItemChanged(pos)
-                            pager.post { if (!draggingStrip) scrubPreview.visibility = View.GONE }
-                        } else {
-                            val gen = viewerGen.get()
-                            viewerExec.execute {
-                                if (gen != viewerGen.get() || draggingStrip || currentPos != pos) return@execute
-                                val bmp = decodeItem(this@ImageViewerActivity, item) ?: run {
-                                    runOnUiThread {
-                                        if (!draggingStrip && currentPos == pos) scrubPreview.visibility = View.GONE
-                                    }
-                                    return@execute
-                                }
-                                fullCache.put(fKey, bmp)
-                                runOnUiThread {
-                                    if (!draggingStrip && currentPos == pos) {
-                                        scrubPreview.setImageBitmap(bmp)
-                                        adapter.notifyItemChanged(pos)
-                                        pager.post { if (!draggingStrip) scrubPreview.visibility = View.GONE }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        scrubPreview.visibility = View.GONE
-                    }
-                    prefetchAround(pos, lastDir)
+                    finishScrub()
                 }
             }
 
@@ -227,8 +256,8 @@ class ImageViewerActivity : AppCompatActivity() {
                     currentPos = bestPos
                     updateOverlayInfo()
                     showScrubPreview(bestPos)
-                    thumbAdapter.notifyItemChanged(old)
-                    thumbAdapter.notifyItemChanged(bestPos)
+                    thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
+                    thumbAdapter.notifyItemChanged(bestPos, PAYLOAD_STATE)
                     scrubStepCount++
                     if (scrubStepCount % 6 == 0) {
                         prefetchMid(bestPos, lastDir, 16, 4)
@@ -238,17 +267,140 @@ class ImageViewerActivity : AppCompatActivity() {
             }
         })
 
-        findViewById<View>(R.id.btnBack).setOnClickListener { finish() }
+        findViewById<View>(R.id.btnBack).setOnClickListener {
+            if (isSelecting()) clearSelection() else finish()
+        }
         findViewById<View>(R.id.btnShare).setOnClickListener { shareCurrent() }
         findViewById<View>(R.id.btnOpenExternal).setOnClickListener { openExternalCurrent() }
         findViewById<View>(R.id.btnDelete).setOnClickListener { deleteCurrent() }
+        findViewById<View>(R.id.btnSelCopy).setOnClickListener { copyOrMoveSelected(move = false) }
+        findViewById<View>(R.id.btnSelMove).setOnClickListener { copyOrMoveSelected(move = true) }
+        findViewById<View>(R.id.btnSelDelete).setOnClickListener { deleteSelected() }
+        findViewById<View>(R.id.btnSelClear).setOnClickListener { clearSelection() }
 
         updateOverlayInfo()
         prefetchAround(currentPos, 0)
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (barsVisible || isSelecting() || items.size <= 1) {
+            if (hiddenScrubbing) {
+                hiddenScrubbing = false
+                scrubCandidate = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                dismissScrubPreview()
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
+        val action = ev.actionMasked
+        if (!hiddenScrubbing) {
+            when (action) {
+                MotionEvent.ACTION_DOWN -> {
+                    scrubCandidate = !isCurrentZoomed() && ev.y >= (rootView.height - scrubZoneHeightPx)
+                    if (scrubCandidate) {
+                        activePointerId = ev.getPointerId(0)
+                        scrubDownX = ev.x
+                        scrubDownY = ev.y
+                        scrubStartPos = currentPos
+                    }
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    scrubCandidate = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (scrubCandidate) {
+                        if (ev.pointerCount > 1 || isCurrentZoomed()) {
+                            scrubCandidate = false
+                            activePointerId = MotionEvent.INVALID_POINTER_ID
+                        } else {
+                            val pIdx = ev.findPointerIndex(activePointerId)
+                            if (pIdx >= 0) {
+                                val dx = ev.getX(pIdx) - scrubDownX
+                                val dy = ev.getY(pIdx) - scrubDownY
+                                if (kotlin.math.abs(dy) > touchSlopPx && kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
+                                    scrubCandidate = false
+                                } else if (kotlin.math.abs(dx) > touchSlopPx && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                                    hiddenScrubbing = true
+                                    scrubCandidate = false
+                                    scrubStepCount = 0
+                                    clearFullDecodeQueue()
+                                    showScrubPreview(currentPos)
+                                    tvScrubCounter.text = "${currentPos + 1} / ${items.size}"
+                                    tvScrubCounter.visibility = View.VISIBLE
+                                    // Cancel child touch sequence cleanly
+                                    val cancel = MotionEvent.obtain(ev).apply { this.action = MotionEvent.ACTION_CANCEL }
+                                    super.dispatchTouchEvent(cancel)
+                                    cancel.recycle()
+                                    handleHiddenScrubMove(dx)
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    scrubCandidate = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                }
+            }
+            return super.dispatchTouchEvent(ev)
+        } else {
+            when (action) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    hiddenScrubbing = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    finishScrub()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val pIdx = ev.findPointerIndex(activePointerId)
+                    if (pIdx >= 0) {
+                        handleHiddenScrubMove(ev.getX(pIdx) - scrubDownX)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    hiddenScrubbing = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    tvScrubCounter.visibility = View.GONE
+                    finishScrub()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    hiddenScrubbing = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    dismissScrubPreview()
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    private fun handleHiddenScrubMove(dx: Float) {
+        val density = resources.displayMetrics.density
+        val stepsFloat = dx / scrubBaseStepPx
+        val accel = 1f + (kotlin.math.abs(dx) / (120f * density))
+        val delta = (stepsFloat * accel).toInt()
+        val newPos = (scrubStartPos + delta).coerceIn(0, items.size - 1)
+        if (newPos != currentPos) {
+            lastDir = if (newPos > currentPos) 1 else -1
+            currentPos = newPos
+            showScrubPreview(newPos)
+            tvScrubCounter.text = "${newPos + 1} / ${items.size}"
+            scrubStepCount++
+            if (scrubStepCount % 6 == 0) {
+                prefetchMid(newPos, lastDir, 16, 4)
+                prefetchThumbnails(newPos, lastDir, 40, 8)
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        dismissScrubPreview()
         clearFullDecodeQueue()
         midGen.incrementAndGet()
         midLifoQueue.clear()
@@ -266,10 +418,21 @@ class ImageViewerActivity : AppCompatActivity() {
     private fun clearFullDecodeQueue() {
         viewerGen.incrementAndGet()
         viewerLifoQueue.clear()
+        inFlightFull.clear()
+    }
+
+    private fun dismissScrubPreview() {
+        scrubGeneration.incrementAndGet()
+        scrubPreview.tag = null
+        scrubPreview.setTag(R.id.scrubPreview, null)
+        scrubPreview.setImageDrawable(null)
+        scrubPreview.visibility = View.GONE
+        tvScrubCounter.visibility = View.GONE
     }
 
     private fun showScrubPreview(pos: Int) {
         val item = items.getOrNull(pos) ?: return
+        val sGen = scrubGeneration.incrementAndGet()
         scrubPreview.visibility = View.VISIBLE
         val fKey = keyFor(item)
         scrubPreview.setTag(R.id.scrubPreview, fKey)
@@ -292,20 +455,75 @@ class ImageViewerActivity : AppCompatActivity() {
             val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
             ThumbEngine.load(this, tKey, MediaBrowserActivity.M_IMAGES, scrubPreview, uri, item.path, 224)
         }
-        val mGen = midGen.get()
+        // Run current scrub preview decode on viewerExec/dedicated priority without being cleared by prefetchMid
         midExec.execute {
-            if (mGen != midGen.get() || scrubPreview.getTag(R.id.scrubPreview) != fKey) return@execute
-            val bmp = decodeMid(this, item) ?: return@execute
-            midCache.put(fKey, bmp)
-            if (scrubPreview.getTag(R.id.scrubPreview) == fKey && draggingStrip) {
-                scrubPreview.post {
-                    if (scrubPreview.getTag(R.id.scrubPreview) == fKey && draggingStrip) {
-                        scrubPreview.tag = null
-                        scrubPreview.setImageBitmap(bmp)
-                    }
+            if (scrubGeneration.get() != sGen) return@execute
+            val bmp = midCache.get(fKey) ?: decodeMid(this, item)?.also { midCache.put(fKey, it) } ?: return@execute
+            runOnUiThread {
+                if (scrubGeneration.get() == sGen && (draggingStrip || hiddenScrubbing)) {
+                    scrubPreview.tag = null
+                    scrubPreview.setImageBitmap(bmp)
                 }
             }
         }
+    }
+
+    private fun finishScrub() {
+        clearFullDecodeQueue()
+        val pos = currentPos
+        val sGen = scrubGeneration.incrementAndGet()
+        layoutMgr.scrollToPositionWithOffset(pos, 0)
+        val item = items.getOrNull(pos)
+        if (item != null) {
+            val fKey = keyFor(item)
+            val cached = fullCache.get(fKey)
+            if (cached != null) {
+                scrubPreview.setImageBitmap(cached)
+                adapter.notifyItemChanged(pos)
+                pager.post {
+                    if (scrubGeneration.get() == sGen && !draggingStrip && !hiddenScrubbing) {
+                        dismissScrubPreview()
+                    }
+                }
+            } else {
+                val gen = viewerGen.get()
+                inFlightFull.add(fKey)
+                viewerExec.execute {
+                    try {
+                        if (gen != viewerGen.get() || scrubGeneration.get() != sGen) return@execute
+                        val bmp = fullCache.get(fKey) ?: decodeItem(this@ImageViewerActivity, item)?.also {
+                            fullCache.put(fKey, it)
+                        }
+                        runOnUiThread {
+                            if (scrubGeneration.get() == sGen && !draggingStrip && !hiddenScrubbing && currentPos == pos) {
+                                if (bmp != null) {
+                                    scrubPreview.setImageBitmap(bmp)
+                                    adapter.notifyItemChanged(pos)
+                                    pager.post {
+                                        if (scrubGeneration.get() == sGen && !draggingStrip && !hiddenScrubbing) {
+                                            dismissScrubPreview()
+                                        }
+                                    }
+                                } else {
+                                    dismissScrubPreview()
+                                }
+                            }
+                        }
+                    } finally {
+                        inFlightFull.remove(fKey)
+                    }
+                }
+            }
+        } else {
+            dismissScrubPreview()
+        }
+        updateOverlayInfo()
+        prefetchAround(pos, lastDir, clearQueue = false)
+    }
+
+    private fun isCurrentZoomed(): Boolean {
+        val vh = pager.findViewHolderForAdapterPosition(currentPos) as? ViewerVH
+        return vh?.img?.isZoomed() == true
     }
 
     private fun scrollThumbToCenter(pos: Int, smooth: Boolean) {
@@ -322,34 +540,214 @@ class ImageViewerActivity : AppCompatActivity() {
         val old = currentPos
         lastDir = if (pos > old) 1 else -1
         currentPos = pos
+        dismissScrubPreview()
         clearFullDecodeQueue()
         layoutMgr.scrollToPositionWithOffset(pos, 0)
         updateOverlayInfo()
         prefetchAround(pos, lastDir)
-        thumbAdapter.notifyItemChanged(old)
-        thumbAdapter.notifyItemChanged(pos)
+        thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
+        thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
         scrollThumbToCenter(pos, smooth = true)
     }
 
+    private fun isSelecting(): Boolean = selectedItems.isNotEmpty()
+
+    private fun toggleSelection(pos: Int) {
+        val item = items.getOrNull(pos) ?: return
+        val key = keyFor(item)
+        if (selectedItems.containsKey(key)) {
+            selectedItems.remove(key)
+        } else {
+            selectedItems[key] = item
+        }
+        thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
+        updateSelectionUi()
+    }
+
+    private fun clearSelection() {
+        if (selectedItems.isEmpty()) return
+        selectedItems.clear()
+        thumbAdapter.notifyDataSetChanged()
+        updateSelectionUi()
+    }
+
+    private fun updateSelectionUi() {
+        backCallback.isEnabled = isSelecting()
+        if (isSelecting()) {
+            barsVisible = true
+            topBar.visibility = View.VISIBLE
+            bottomBar.visibility = View.VISIBLE
+            normalActions.visibility = View.GONE
+            selectionActions.visibility = View.VISIBLE
+            tvTitle.text = "${selectedItems.size}件選択中"
+        } else {
+            normalActions.visibility = View.VISIBLE
+            selectionActions.visibility = View.GONE
+            updateOverlayInfo()
+        }
+    }
+
+    private fun copyOrMoveSelected(move: Boolean) {
+        val snapshot = selectedItems.values.toList()
+        if (snapshot.isEmpty()) return
+        lifecycleScope.launch {
+            val files = withContext(Dispatchers.IO) {
+                snapshot.mapNotNull { it.path?.let(::File) }.filter { it.exists() }
+            }
+            if (files.isEmpty()) {
+                Util.toast(this@ImageViewerActivity, "対象ファイルが見つかりません")
+                return@launch
+            }
+            FileClipboard.set(files, move)
+            val label = if (move) "切り取り" else "コピー"
+            val skipped = snapshot.size - files.size
+            val msg = if (skipped > 0) {
+                "${files.size}件を${label}しました（対象外 ${skipped}件）"
+            } else {
+                "${files.size}件を${label}しました"
+            }
+            Util.toast(this@ImageViewerActivity, msg)
+            clearSelection()
+        }
+    }
+
+    private fun applyDeletedKeys(deletedKeys: Set<String>) {
+        if (deletedKeys.isEmpty()) return
+        setResult(RESULT_OK)
+        val prevKey = items.getOrNull(currentPos)?.let(::keyFor)
+        val prevPos = currentPos
+        for (k in deletedKeys) {
+            fullCache.remove(k)
+            midCache.remove(k)
+            selectedItems.remove(k)
+        }
+        items.removeAll { keyFor(it) in deletedKeys }
+        ViewerSession.items.removeAll { keyFor(it) in deletedKeys }
+        if (items.isEmpty()) {
+            finish()
+            return
+        }
+        currentPos = if (prevKey != null && prevKey !in deletedKeys) {
+            items.indexOfFirst { keyFor(it) == prevKey }.takeIf { it >= 0 }
+                ?: prevPos.coerceIn(0, items.lastIndex)
+        } else {
+            prevPos.coerceIn(0, items.lastIndex)
+        }
+        dismissScrubPreview()
+        adapter.notifyDataSetChanged()
+        thumbAdapter.notifyDataSetChanged()
+        pager.scrollToPosition(currentPos)
+        scrollThumbToCenter(currentPos, smooth = false)
+        updateSelectionUi()
+        updateOverlayInfo()
+        prefetchAround(currentPos, 0)
+    }
+
+    private fun deleteItemsWithPermission(targets: List<ViewerItem>) {
+        if (isDeleting || targets.isEmpty()) return
+        isDeleting = true
+        lifecycleScope.launch {
+            var needsConsentUris: List<Uri> = emptyList()
+            var recoverIntentSender: android.content.IntentSender? = null
+            var recoverKeys: Set<String> = emptySet()
+
+            val deletedKeys = withContext(Dispatchers.IO) {
+                val removed = HashSet<String>()
+                val pendingUris = ArrayList<Uri>()
+                val pendingKeys = HashSet<String>()
+                for (item in targets) {
+                    val k = keyFor(item)
+                    try {
+                        val ok = if (item.id >= 0) {
+                            val u = item.uri ?: Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES)
+                            contentResolver.delete(u, null, null) > 0
+                        } else {
+                            item.path?.let { File(it).delete() } ?: false
+                        }
+                        if (ok) {
+                            removed.add(k)
+                        } else if (item.id >= 0) {
+                            pendingUris.add(item.uri ?: Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES))
+                            pendingKeys.add(k)
+                        }
+                    } catch (sec: SecurityException) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && item.id >= 0) {
+                                pendingUris.add(item.uri ?: Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES))
+                                pendingKeys.add(k)
+                            } else if (recoverIntentSender == null) {
+                                recoverIntentSender = sec.userAction.actionIntent.intentSender
+                                recoverKeys = setOf(k)
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && pendingUris.isNotEmpty()) {
+                    needsConsentUris = pendingUris
+                    pendingDeleteKeys = pendingKeys
+                }
+                removed
+            }
+
+            if (deletedKeys.isNotEmpty()) {
+                applyDeletedKeys(deletedKeys)
+                Util.toast(this@ImageViewerActivity, "${deletedKeys.size}件削除しました")
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && needsConsentUris.isNotEmpty()) {
+                try {
+                    val pi = MediaStore.createDeleteRequest(contentResolver, needsConsentUris)
+                    deleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                    return@launch
+                } catch (_: Throwable) {
+                }
+            } else if (recoverIntentSender != null) {
+                try {
+                    pendingDeleteKeys = recoverKeys
+                    deleteLauncher.launch(IntentSenderRequest.Builder(recoverIntentSender!!).build())
+                    return@launch
+                } catch (_: Throwable) {
+                }
+            }
+
+            isDeleting = false
+            if (deletedKeys.isEmpty()) {
+                Util.toast(this@ImageViewerActivity, "削除失敗")
+            }
+        }
+    }
+
     private fun toggleBars() {
+        if (isSelecting()) return
         barsVisible = !barsVisible
         val vis = if (barsVisible) View.VISIBLE else View.GONE
         topBar.visibility = vis
         bottomBar.visibility = vis
+        if (barsVisible) {
+            scrollThumbToCenter(currentPos, smooth = false)
+        }
     }
 
     private fun updateOverlayInfo() {
         if (items.isEmpty()) return
         val item = items[currentPos]
-        tvTitle.text = item.name
+        val expectedKey = keyFor(item)
+        val gen = infoGen.incrementAndGet()
+        if (!isSelecting()) {
+            tvTitle.text = item.name
+        }
         tvCounter.text = "${currentPos + 1} / ${items.size}"
         tvInfo.text = Util.formatSize(item.size)
+        if (draggingStrip || hiddenScrubbing) return
         val path = item.path
         if (path != null) {
-            val pos = currentPos
             lifecycleScope.launch {
                 val info = withContext(Dispatchers.IO) { FmCore.imageInfo(path) }
-                if (pos == currentPos && info.isNotEmpty()) {
+                val curItem = items.getOrNull(currentPos)
+                if (gen == infoGen.get() && curItem != null && keyFor(curItem) == expectedKey &&
+                    !draggingStrip && !hiddenScrubbing && info.isNotEmpty()
+                ) {
                     val p = info.split('\u0001')
                     if (p.size >= 4) {
                         val sz = p[2].toLongOrNull() ?: item.size
@@ -403,47 +801,24 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun deleteCurrent() {
         val item = items.getOrNull(currentPos) ?: return
-        val targetKey = keyFor(item)
         AlertDialog.Builder(this)
             .setTitle(R.string.confirm_delete)
             .setMessage("${item.name} を削除しますか？")
             .setPositiveButton(R.string.ok) { _, _ ->
-                lifecycleScope.launch {
-                    val ok = withContext(Dispatchers.IO) {
-                        try {
-                            if (item.id >= 0) {
-                                val u = item.uri ?: MediaStore.Images.Media.EXTERNAL_CONTENT_URI.buildUpon()
-                                    .appendPath(item.id.toString()).build()
-                                contentResolver.delete(u, null, null) > 0
-                            } else {
-                                item.path?.let { File(it).delete() } ?: false
-                            }
-                        } catch (_: Throwable) {
-                            false
-                        }
-                    }
-                    if (ok) {
-                        setResult(RESULT_OK)
-                        fullCache.remove(targetKey)
-                        midCache.remove(targetKey)
-                        val idx = items.indexOfFirst { keyFor(it) == targetKey }
-                        if (idx >= 0) items.removeAt(idx)
-                        ViewerSession.items.removeAll { keyFor(it) == targetKey }
-                        if (items.isEmpty()) {
-                            finish()
-                        } else {
-                            if (currentPos >= items.size) currentPos = items.size - 1
-                            adapter.notifyDataSetChanged()
-                            thumbAdapter.notifyDataSetChanged()
-                            pager.scrollToPosition(currentPos)
-                            scrollThumbToCenter(currentPos, smooth = false)
-                            updateOverlayInfo()
-                            prefetchAround(currentPos, 0)
-                        }
-                    } else {
-                        Util.toast(this@ImageViewerActivity, "削除失敗")
-                    }
-                }
+                deleteItemsWithPermission(listOf(item))
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun deleteSelected() {
+        if (selectedItems.isEmpty()) return
+        val targets = selectedItems.values.toList()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.confirm_delete)
+            .setMessage("${targets.size}件の画像を削除しますか？")
+            .setPositiveButton(R.string.ok) { _, _ ->
+                deleteItemsWithPermission(targets)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -451,21 +826,32 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun keyFor(item: ViewerItem): String = "${item.id}:${item.path ?: item.uri ?: item.name}"
 
-    private fun thumbKeyFor(item: ViewerItem): String =
-        "v3:${MediaBrowserActivity.M_IMAGES}:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.name}"
+    private fun thumbKeyFor(item: ViewerItem): String {
+        item.cachedThumbKey?.let { return it }
+        return "v3:${MediaBrowserActivity.M_IMAGES}:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.name}".also {
+            item.cachedThumbKey = it
+        }
+    }
 
-    private fun prefetchAround(pos: Int, dir: Int) {
+    private fun prefetchAround(pos: Int, dir: Int, clearQueue: Boolean = true) {
         val d = if (dir == 0) 1 else dir
-        val fullIndices = listOf(pos + d, pos - d, pos + 2 * d, pos - 2 * d, pos + 3 * d)
+        // LIFO queue: enqueue farthest first so nearest (+d, -d) is executed first
+        val fullIndices = listOf(pos + 3 * d, pos - 2 * d, pos + 2 * d, pos - d, pos + d)
+        if (clearQueue) clearFullDecodeQueue()
         val gen = viewerGen.get()
         for (idx in fullIndices) {
             if (idx in items.indices) {
                 val it = items[idx]
                 val k = keyFor(it)
-                if (fullCache.get(k) == null) {
+                if (fullCache.get(k) == null && inFlightFull.add(k)) {
                     viewerExec.execute {
-                        if (gen != viewerGen.get() || draggingStrip) return@execute
-                        decodeItem(this, it)?.let { bmp -> fullCache.put(k, bmp) }
+                        try {
+                            if (gen != viewerGen.get() || draggingStrip || hiddenScrubbing) return@execute
+                            if (fullCache.get(k) != null) return@execute
+                            decodeItem(this, it)?.let { bmp -> fullCache.put(k, bmp) }
+                        } finally {
+                            inFlightFull.remove(k)
+                        }
                     }
                 }
             }
@@ -485,20 +871,8 @@ class ImageViewerActivity : AppCompatActivity() {
         midLifoQueue.clear()
         val mGen = midGen.get()
         val maxStep = maxOf(ahead, behind)
-        for (step in 1..maxStep) {
-            if (step <= ahead) {
-                val fIdx = pos + step * d
-                if (fIdx in items.indices) {
-                    val it = items[fIdx]
-                    val k = keyFor(it)
-                    if (midCache.get(k) == null && fullCache.get(k) == null) {
-                        midExec.execute {
-                            if (mGen != midGen.get()) return@execute
-                            decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
-                        }
-                    }
-                }
-            }
+        // Enqueue farthest steps first for LIFO so closest items execute first
+        for (step in maxStep downTo 1) {
             if (step <= behind) {
                 val bIdx = pos - step * d
                 if (bIdx in items.indices) {
@@ -507,6 +881,21 @@ class ImageViewerActivity : AppCompatActivity() {
                     if (midCache.get(k) == null && fullCache.get(k) == null) {
                         midExec.execute {
                             if (mGen != midGen.get()) return@execute
+                            if (midCache.get(k) != null || fullCache.get(k) != null) return@execute
+                            decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
+                        }
+                    }
+                }
+            }
+            if (step <= ahead) {
+                val fIdx = pos + step * d
+                if (fIdx in items.indices) {
+                    val it = items[fIdx]
+                    val k = keyFor(it)
+                    if (midCache.get(k) == null && fullCache.get(k) == null) {
+                        midExec.execute {
+                            if (mGen != midGen.get()) return@execute
+                            if (midCache.get(k) != null || fullCache.get(k) != null) return@execute
                             decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
                         }
                     }
@@ -516,24 +905,25 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     private fun decodeMid(ctx: Context, item: ViewerItem): Bitmap? {
-        val midDim = 512
+        val maxLong = 1024
         val path = item.path
-        if (path != null && File(path).canRead()) {
+        if (path != null) {
             try {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(path, bounds)
                 if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    val longest = maxOf(bounds.outWidth, bounds.outHeight)
                     var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= midDim &&
-                        bounds.outHeight / (sample * 2) >= midDim
-                    ) {
+                    while (longest / sample > maxLong) {
                         sample *= 2
                     }
                     val opts = BitmapFactory.Options().apply {
                         inSampleSize = sample
                         inPreferredConfig = Bitmap.Config.RGB_565
                     }
-                    BitmapFactory.decodeFile(path, opts)?.let { return it }
+                    BitmapFactory.decodeFile(path, opts)?.let { raw ->
+                        return ThumbEngine.applyExifIfNeeded(path, raw)
+                    }
                 }
             } catch (_: Throwable) {
             }
@@ -544,9 +934,8 @@ class ImageViewerActivity : AppCompatActivity() {
             ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             var sample = 1
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                while (bounds.outWidth / (sample * 2) >= midDim &&
-                    bounds.outHeight / (sample * 2) >= midDim
-                ) {
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                while (longest / sample > maxLong) {
                     sample *= 2
                 }
             }
@@ -591,8 +980,9 @@ class ImageViewerActivity : AppCompatActivity() {
         val path = item.path
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                val src = if (path != null && File(path).canRead()) {
-                    ImageDecoder.createSource(File(path))
+                val src = if (path != null) {
+                    val f = File(path)
+                    if (f.canRead()) ImageDecoder.createSource(f) else null
                 } else {
                     uriFor(item)?.let { ImageDecoder.createSource(ctx.contentResolver, it) }
                 }
@@ -632,7 +1022,9 @@ class ImageViewerActivity : AppCompatActivity() {
                 while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) {
                     sample *= 2
                 }
-                BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.let { return it }
+                BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.let {
+                    return ThumbEngine.applyExifIfNeeded(path, it)
+                }
             } catch (_: Throwable) {
             }
         }
@@ -676,26 +1068,30 @@ class ImageViewerActivity : AppCompatActivity() {
                 holder.img.setImageBitmap(cached)
                 return
             }
-            // Progressive stage 1: show cached thumbnail immediately so screen is never black
-            val thumbBmp = ThumbEngine.getCached(thumbKeyFor(item))
+            val midBmp = midCache.get(key)
+            val thumbBmp = midBmp ?: ThumbEngine.getCached(thumbKeyFor(item))
             if (thumbBmp != null) {
                 holder.img.setImageBitmap(thumbBmp)
             } else {
                 holder.img.setImageDrawable(null)
             }
-            if (draggingStrip) return
+            if (draggingStrip || hiddenScrubbing) return
 
             val gen = viewerGen.get()
+            inFlightFull.add(key)
             viewerExec.execute {
-                if (gen != viewerGen.get() || holder.img.tag != key || draggingStrip) return@execute
-                val bmp = decodeItem(this@ImageViewerActivity, item) ?: return@execute
-                fullCache.put(key, bmp)
-                if (holder.img.tag == key) {
+                try {
+                    if (gen != viewerGen.get() || draggingStrip || hiddenScrubbing) return@execute
+                    val bmp = fullCache.get(key) ?: decodeItem(this@ImageViewerActivity, item)?.also {
+                        fullCache.put(key, it)
+                    } ?: return@execute
                     holder.img.post {
-                        if (holder.img.tag == key) {
+                        if (gen == viewerGen.get() && holder.img.tag == key) {
                             holder.img.setImageBitmap(bmp)
                         }
                     }
+                } finally {
+                    inFlightFull.remove(key)
                 }
             }
         }
@@ -709,18 +1105,44 @@ class ImageViewerActivity : AppCompatActivity() {
             return ThumbVH(v).apply {
                 itemView.setOnClickListener {
                     val pos = bindingAdapterPosition
-                    if (pos != RecyclerView.NO_POSITION) jumpTo(pos)
+                    if (pos == RecyclerView.NO_POSITION) return@setOnClickListener
+                    if (isSelecting()) toggleSelection(pos) else jumpTo(pos)
+                }
+                itemView.setOnLongClickListener {
+                    val pos = bindingAdapterPosition
+                    if (pos == RecyclerView.NO_POSITION) return@setOnLongClickListener false
+                    itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    toggleSelection(pos)
+                    true
                 }
             }
         }
 
         override fun getItemCount(): Int = items.size
 
+        override fun onBindViewHolder(holder: ThumbVH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isNotEmpty()) {
+                val item = items[position]
+                val isSel = selectedItems.containsKey(keyFor(item))
+                holder.border.visibility = if (position == currentPos && !isSel) View.VISIBLE else View.GONE
+                holder.selOverlay.visibility = if (isSel) View.VISIBLE else View.GONE
+                holder.selCheck.visibility = if (isSel) View.VISIBLE else View.GONE
+                holder.itemView.isSelected = isSel
+                return
+            }
+            super.onBindViewHolder(holder, position, payloads)
+        }
+
         override fun onBindViewHolder(holder: ThumbVH, position: Int) {
             val item = items[position]
             val key = thumbKeyFor(item)
+            val isSel = selectedItems.containsKey(keyFor(item))
             holder.thumb.tag = key
-            holder.border.visibility = if (position == currentPos) View.VISIBLE else View.GONE
+            holder.border.visibility = if (position == currentPos && !isSel) View.VISIBLE else View.GONE
+            holder.selOverlay.visibility = if (isSel) View.VISIBLE else View.GONE
+            holder.selCheck.visibility = if (isSel) View.VISIBLE else View.GONE
+            holder.itemView.isSelected = isSel
+            holder.itemView.contentDescription = item.name
             val syncBmp = ThumbEngine.getCachedOrMicroSync(key)
             if (syncBmp != null) {
                 holder.thumb.setImageBitmap(syncBmp)
@@ -734,5 +1156,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private class ThumbVH(v: View) : RecyclerView.ViewHolder(v) {
         val thumb: ImageView = v.findViewById(R.id.thumb)
         val border: View = v.findViewById(R.id.border)
+        val selOverlay: View = v.findViewById(R.id.selOverlay)
+        val selCheck: ImageView = v.findViewById(R.id.selCheck)
     }
 }

@@ -748,16 +748,22 @@ pub fn scan_media_buckets(root: &str, kind: i32, show_hidden: bool) -> String {
             if p == android_dir {
                 continue;
             }
-            let meta = match fs::symlink_metadata(&p) {
-                Ok(m) => m,
-                Err(_) => continue,
+            let Ok(ft) = e.file_type() else {
+                continue;
             };
-            if meta.file_type().is_symlink() {
+            if ft.is_symlink() {
                 continue;
             }
-            if meta.is_dir() {
+            if ft.is_dir() {
                 subdirs.push(p);
             } else if media_ext_matches(&name, kind) {
+                let meta = match fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    continue;
+                }
                 let sz = meta.len();
                 let mt = meta_mtime_ms(&meta);
                 count += 1;
@@ -815,6 +821,9 @@ pub fn list_media_dir(dir: &str, kind: i32, show_hidden: bool) -> String {
         if !show_hidden && name.starts_with('.') {
             continue;
         }
+        if !media_ext_matches(&name, kind) {
+            continue;
+        }
         let p = e.path();
         let meta = match fs::symlink_metadata(&p) {
             Ok(m) => m,
@@ -823,14 +832,12 @@ pub fn list_media_dir(dir: &str, kind: i32, show_hidden: bool) -> String {
         if meta.file_type().is_symlink() || meta.is_dir() {
             continue;
         }
-        if media_ext_matches(&name, kind) {
-            files.push((
-                name,
-                p.to_string_lossy().to_string(),
-                meta.len(),
-                meta_mtime_ms(&meta),
-            ));
-        }
+        files.push((
+            name,
+            p.to_string_lossy().to_string(),
+            meta.len(),
+            meta_mtime_ms(&meta),
+        ));
     }
     files.sort_by(|a, b| b.3.cmp(&a.3));
     let mut out = String::new();

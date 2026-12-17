@@ -677,7 +677,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 is MediaGridVH -> {
                     val item = displayEntries.getOrNull(pos) as? GridEntry.MediaItem ?: continue
                     val row = item.row
-                    val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
+                    val key = ThumbEngine.thumbKey(mode, row)
                     vh.thumb.tag = key
                     val uri = if (row.id >= 0) uriFor(row) else null
                     ThumbEngine.load(this, key, mode, vh.thumb, uri, row.path, tSize, forceDiskDecode)
@@ -686,7 +686,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                     if (!isGridCategory()) continue
                     val item = displayEntries.getOrNull(pos) as? GridEntry.MediaItem ?: continue
                     val row = item.row
-                    val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
+                    val key = ThumbEngine.thumbKey(mode, row)
                     vh.icon.tag = key
                     val uri = if (row.id >= 0) uriFor(row) else null
                     ThumbEngine.load(this, key, mode, vh.icon, uri, row.path, 112, forceDiskDecode)
@@ -726,7 +726,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             for (i in from..to) {
                 val item = displayEntries[i] as? GridEntry.MediaItem ?: continue
                 val r = item.row
-                val key = ThumbEngine.mediaKey(mode, r.id, r.path, r.name)
+                val key = ThumbEngine.thumbKey(mode, r)
                 val uri = if (r.id >= 0) Media.uriFor(r.id, mode) else null
                 out.add(ThumbPrefetchItem(key, mode, uri, r.path, tSize))
             }
@@ -950,7 +950,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                             }
                         }
                     } else {
-                        queryAllRows()
+                        queryAllRows(cancelSig)
                     }
                     if (ms.isEmpty() && b?.samplePath != null && Media.hasAllAccess(this@MediaBrowserActivity)) {
                         val parent = File(b.samplePath).parentFile
@@ -972,11 +972,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 recycler.post { prefetchVisibleRange() }
             }
             if (mode == M_IMAGES && allRows.isNotEmpty()) {
-                val warmItems = allRows.mapNotNull { r ->
-                    val p = r.path
-                    if (p != null) ThumbEngine.thumbKey(mode, r) to p else null
-                }
-                if (warmItems.isNotEmpty()) ThumbEngine.startWarmup(warmItems)
+                ThumbEngine.startWarmupRows(mode, allRows.toList())
             }
         }
     }
@@ -998,7 +994,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun queryAllRows(): List<MediaRow> {
+    private fun queryAllRows(cancelSignal: android.os.CancellationSignal? = null): List<MediaRow> {
         val uri = baseUri()
         var sel: String? = null
         var args: Array<String>? = null
@@ -1012,7 +1008,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             args = d.second
         }
         val limit = if (mode == M_RECENT) 2000 else 0
-        return Media.queryAll(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, limit)
+        return Media.queryAll(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, limit, cancelSignal)
     }
 
     private fun queryAllRowsStreaming(
@@ -1369,11 +1365,14 @@ class MediaBrowserActivity : AppCompatActivity() {
     private fun openRow(row: MediaRow) {
         if (mode == M_IMAGES) {
             ViewerSession.items.clear()
-            filteredRows.forEach {
-                val u = if (it.id >= 0) Media.uriFor(it.id, mode) else null
-                ViewerSession.items.add(ViewerItem(it.id, it.name, it.path, u, it.size, it.mtime, it.mime))
+            ViewerSession.items.ensureCapacity(filteredRows.size)
+            val targetKey = rowKey(row)
+            var foundIdx = 0
+            filteredRows.forEachIndexed { idx, it ->
+                if (rowKey(it) == targetKey) foundIdx = idx
+                ViewerSession.items.add(ViewerItem(it.id, it.name, it.path, null, it.size, it.mtime, it.mime))
             }
-            ViewerSession.startIndex = filteredRows.indexOfFirst { rowKey(it) == rowKey(row) }.coerceAtLeast(0)
+            ViewerSession.startIndex = foundIdx
             viewerLauncher.launch(Intent(this, ImageViewerActivity::class.java))
             return
         }

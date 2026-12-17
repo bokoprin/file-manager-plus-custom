@@ -401,6 +401,79 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmExifBatchGe
     thumb::thumb_warm_exif_batch_gen(&s, expected_gen as u64)
 }
 
+fn fill_direct_buffer_impl<'a>(
+    env: &JNIEnv<'a>,
+    hashes: &JLongArray<'a>,
+    max_count: usize,
+    tile_dim: jint,
+    direct_buf: &JByteBuffer<'a>,
+    out_hit_mask: &JByteArray<'a>,
+) -> jint {
+    let n_h = env.get_array_length(hashes).unwrap_or(0).max(0) as usize;
+    let n_m = env.get_array_length(out_hit_mask).unwrap_or(0).max(0) as usize;
+    let n = max_count.min(n_h).min(n_m);
+    if n == 0 || (tile_dim != 32 && tile_dim != 64) {
+        return 0;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(direct_buf) else {
+        return 0;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(direct_buf) else {
+        return 0;
+    };
+    if ptr.is_null() || cap == 0 {
+        return 0;
+    }
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
+
+    if n <= 256 {
+        let mut h_stack = [0i64; 256];
+        if env.get_long_array_region(hashes, 0, &mut h_stack[..n]).is_err() {
+            return 0;
+        }
+        let mut u_stack = [0u64; 256];
+        for i in 0..n {
+            u_stack[i] = h_stack[i] as u64;
+        }
+        let mut m_stack = [0u8; 256];
+        let hits = thumb::fill_direct_buffer_bytes(
+            tile_dim as usize,
+            &u_stack[..n],
+            dst_slice,
+            &mut m_stack[..n],
+        );
+        let m_i8 = unsafe { std::slice::from_raw_parts(m_stack.as_ptr() as *const i8, n) };
+        if env.set_byte_array_region(out_hit_mask, 0, m_i8).is_err() {
+            return 0;
+        }
+        return hits;
+    }
+
+    let item_bytes = (tile_dim as usize) * (tile_dim as usize) * 2;
+    let max_by_cap = cap / item_bytes;
+    let effective_n = n.min(max_by_cap);
+    if effective_n == 0 {
+        return 0;
+    }
+    let mut h_buf = vec![0i64; effective_n];
+    if env.get_long_array_region(hashes, 0, &mut h_buf).is_err() {
+        return 0;
+    }
+    let u_hashes: Vec<u64> = h_buf.iter().map(|&v| v as u64).collect();
+    let mut m_buf = vec![0u8; n];
+    let hits = thumb::fill_direct_buffer_bytes(
+        tile_dim as usize,
+        &u_hashes,
+        dst_slice,
+        &mut m_buf[..effective_n],
+    );
+    let m_i8: Vec<i8> = m_buf.iter().map(|&b| b as i8).collect();
+    if env.set_byte_array_region(out_hit_mask, 0, &m_i8).is_err() {
+        return 0;
+    }
+    hits
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_fillDirectBufferFromMmap<'a>(
     env: JNIEnv<'a>,
@@ -410,32 +483,21 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_fillDirectBufferFrom
     direct_buf: JByteBuffer<'a>,
     out_hit_mask: JByteArray<'a>,
 ) -> jint {
-    let n_h = env.get_array_length(&hashes).unwrap_or(0).max(0) as usize;
-    let n_m = env.get_array_length(&out_hit_mask).unwrap_or(0).max(0) as usize;
-    let n = n_h.min(n_m);
-    if n == 0 || (tile_dim != 32 && tile_dim != 64) {
-        return 0;
-    }
-    let mut h_buf = vec![0i64; n];
-    if env.get_long_array_region(&hashes, 0, &mut h_buf).is_err() {
-        return 0;
-    }
-    let u_hashes: Vec<u64> = h_buf.iter().map(|&v| v as u64).collect();
-    let mut m_buf = vec![0u8; n];
-    let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
-        return 0;
-    };
-    let Ok(cap) = env.get_direct_buffer_capacity(&direct_buf) else {
-        return 0;
-    };
-    if ptr.is_null() || cap == 0 {
-        return 0;
-    }
-    let dst_slice = unsafe { std::slice::from_raw_parts_mut(ptr, cap) };
-    let hits = thumb::fill_direct_buffer_bytes(tile_dim as usize, &u_hashes, dst_slice, &mut m_buf);
-    let m_i8: Vec<i8> = m_buf.iter().map(|&b| b as i8).collect();
-    let _ = env.set_byte_array_region(&out_hit_mask, 0, &m_i8);
-    hits
+    fill_direct_buffer_impl(&env, &hashes, usize::MAX, tile_dim, &direct_buf, &out_hit_mask)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_fillDirectBufferFromMmapCount<'a>(
+    env: JNIEnv<'a>,
+    _: JClass<'a>,
+    hashes: JLongArray<'a>,
+    count: jint,
+    tile_dim: jint,
+    direct_buf: JByteBuffer<'a>,
+    out_hit_mask: JByteArray<'a>,
+) -> jint {
+    let limit = count.max(0) as usize;
+    fill_direct_buffer_impl(&env, &hashes, limit, tile_dim, &direct_buf, &out_hit_mask)
 }
 
 #[no_mangle]
