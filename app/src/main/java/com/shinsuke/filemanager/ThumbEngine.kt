@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
@@ -64,27 +66,6 @@ object ThumbEngine {
     private val l1Cache: LruCache<String, Bitmap> by lazy {
         object : LruCache<String, Bitmap>(l1SizeBytes) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
-
-            override fun entryRemoved(
-                evicted: Boolean,
-                key: String,
-                oldValue: Bitmap,
-                newValue: Bitmap?
-            ) {
-                if (newValue != null || !oldValue.isMutable || oldValue.isRecycled) return
-                if (oldValue.width == MICRO_DIM &&
-                    oldValue.height == MICRO_DIM &&
-                    oldValue.config == Bitmap.Config.RGB_565
-                ) {
-                    synchronized(microPool) {
-                        if (microPool.size < 64) microPool.addLast(oldValue)
-                    }
-                } else {
-                    synchronized(reusablePool) {
-                        if (reusablePool.size < 48) reusablePool.addLast(oldValue)
-                    }
-                }
-            }
         }
     }
 
@@ -134,6 +115,9 @@ object ThumbEngine {
     fun mediaKey(mode: Int, id: Long, path: String?, name: String): String =
         "m:$mode:$id:${path ?: name}"
 
+    fun mediaKey(mode: Int, row: MediaRow): String =
+        "v3:$mode:${row.id}:${row.mtime}:${row.size}:${row.path ?: row.name}"
+
     fun fnv1a64(s: String): Long {
         var h = -3750763034362895579L // 0xcbf29ce484222325UL
         val prime = 1099511628211L    // 0x100000001b3UL
@@ -146,7 +130,7 @@ object ThumbEngine {
 
     fun thumbKey(mode: Int, row: MediaRow): String {
         row.cachedThumbKey?.let { return it }
-        val k = mediaKey(mode, row.id, row.path, row.name)
+        val k = mediaKey(mode, row)
         row.cachedThumbKey = k
         row.cachedThumbHash = fnv1a64(k)
         return k
@@ -168,6 +152,13 @@ object ThumbEngine {
             mainHandler.removeCallbacks(clearScrollingRunnable)
             mainHandler.postDelayed(clearScrollingRunnable, 500L)
         }
+    }
+
+    fun resetScrollingState() {
+        mainHandler.removeCallbacks(clearScrollingRunnable)
+        fastScrolling = false
+        isScrolling.set(false)
+        FmCore.thumbSetWarmPaused(false)
     }
 
     private fun bucketFor(targetSize: Int): String = when {
@@ -289,32 +280,33 @@ object ThumbEngine {
 
     private val cropRectLocal = ThreadLocal.withInitial { Rect() }
 
-    private fun saveUltraAndMicro(hash: Long, src: Bitmap) {
-        if (src.isRecycled || src.width <= 0 || src.height <= 0) return
-        try {
+    private fun saveUltraAndMicro(hash: Long, src: Bitmap): Boolean {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return false
+        return try {
             val side = minOf(src.width, src.height)
             val sx = (src.width - side) / 2
             val sy = (src.height - side) / 2
             val crop = cropRectLocal.get()!!.apply { set(sx, sy, sx + side, sy + side) }
 
-            val uBmp = ultraScratchBmp.get() ?: return
-            val uBuf = ultraScratchBuf.get() ?: return
+            val uBmp = ultraScratchBmp.get() ?: return false
+            val uBuf = ultraScratchBuf.get() ?: return false
             Canvas(uBmp).drawBitmap(src, crop, ultraRect, thumbPaint)
             uBmp.copyPixelsToBuffer(ByteBuffer.wrap(uBuf))
-            FmCore.ultraPutHash(hash, uBuf)
+            val okU = FmCore.ultraPutHash(hash, uBuf)
 
-            val mBmp = microScratchBmp.get() ?: return
-            val mBuf = microScratchBuf.get() ?: return
+            val mBmp = microScratchBmp.get() ?: return false
+            val mBuf = microScratchBuf.get() ?: return false
             Canvas(mBmp).drawBitmap(src, crop, microRect, thumbPaint)
             mBmp.copyPixelsToBuffer(ByteBuffer.wrap(mBuf))
-            FmCore.microPutHash(hash, mBuf)
+            val okM = FmCore.microPutHash(hash, mBuf)
+            okU && okM
         } catch (_: Throwable) {
+            false
         }
     }
 
-    private fun saveMicroIfNeeded(key: String, src: Bitmap) {
+    private fun saveMicroIfNeeded(key: String, src: Bitmap): Boolean =
         saveUltraAndMicro(fnv1a64(key), src)
-    }
 
     fun decodeAndCacheForAtlas(
         appCtx: Context,
@@ -333,15 +325,13 @@ object ThumbEngine {
                 if (packBytes != null && packBytes.isNotEmpty()) {
                     val bmp = decodePackBytes(packBytes, MICRO_DIM)
                     if (bmp != null) {
-                        saveUltraAndMicro(hash, bmp)
-                        ok = true
+                        ok = saveUltraAndMicro(hash, bmp)
                         return@execute
                     }
                 }
                 val bmp = decodeOrFetch(appCtx, key, mode, uri, row.path, 112)
                 if (bmp != null) {
-                    saveUltraAndMicro(hash, bmp)
-                    ok = true
+                    ok = saveUltraAndMicro(hash, bmp)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -394,7 +384,7 @@ object ThumbEngine {
         cancelWarmup()
         if (items.isEmpty()) return
         val wGen = warmGen.get()
-        // Phase A: Rust zero-heap EXIF batch warmup (runs in native C/Rust with no JVM allocation)
+        // Phase A: Rust zero-heap EXIF batch warmup first, then Phase B SIMD fallback for non-EXIF items
         warmExec.execute {
             val prevPri = Thread.currentThread().priority
             Thread.currentThread().priority = Thread.MIN_PRIORITY
@@ -414,49 +404,40 @@ object ThumbEngine {
                 if (cnt > 0 && wGen == warmGen.get()) {
                     FmCore.thumbWarmExifBatch(sb.toString())
                 }
+                if (wGen != warmGen.get()) return@execute
+                val nWorkers = 4
+                val chunkSize = (items.size + nWorkers - 1) / nWorkers
+                for (start in items.indices step chunkSize) {
+                    val end = (start + chunkSize).coerceAtMost(items.size)
+                    val slice = items.subList(start, end)
+                    warmExec.execute {
+                        val p2 = Thread.currentThread().priority
+                        Thread.currentThread().priority = Thread.MIN_PRIORITY
+                        try {
+                            val baos = ByteArrayOutputStream(8192)
+                            for ((key, path) in slice) {
+                                while (isScrolling.get() && wGen == warmGen.get()) {
+                                    Thread.sleep(80)
+                                }
+                                if (wGen != warmGen.get()) return@execute
+                                if (FmCore.thumbHas(key)) continue
+                                val h = fnv1a64(key)
+                                val bmp = decodeFileSimd(path, 224) ?: continue
+                                saveUltraAndMicro(h, bmp)
+                                baos.reset()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                                bmp.recycle()
+                                val bytes = baos.toByteArray()
+                                if (bytes.isNotEmpty()) FmCore.thumbPut(key, bytes)
+                            }
+                            FmCore.thumbFlush()
+                        } finally {
+                            Thread.currentThread().priority = p2
+                        }
+                    }
+                }
             } finally {
                 Thread.currentThread().priority = prevPri
-            }
-        }
-        // Phase B: Kotlin SIMD fallback for items without EXIF thumbnails
-        val nWorkers = 4
-        val chunkSize = (items.size + nWorkers - 1) / nWorkers
-        for (start in items.indices step chunkSize) {
-            val end = (start + chunkSize).coerceAtMost(items.size)
-            val slice = items.subList(start, end)
-            warmExec.execute {
-                val prevPri = Thread.currentThread().priority
-                Thread.currentThread().priority = Thread.MIN_PRIORITY
-                try {
-                    val baos = ByteArrayOutputStream(8192)
-                    for ((key, path) in slice) {
-                        while (isScrolling.get() && wGen == warmGen.get()) {
-                            Thread.sleep(80)
-                        }
-                        if (wGen != warmGen.get()) return@execute
-                        if (FmCore.thumbHas(key)) continue
-                        val h = fnv1a64(key)
-                        val exif = FmCore.extractExifThumb(path)
-                        if (exif != null && exif.isNotEmpty()) {
-                            FmCore.thumbPut(key, exif)
-                            decodePackBytes(exif, MICRO_DIM)?.let { mb ->
-                                saveUltraAndMicro(h, mb)
-                                mb.recycle()
-                            }
-                            continue
-                        }
-                        val bmp = decodeFileSimd(path, 224) ?: continue
-                        saveUltraAndMicro(h, bmp)
-                        baos.reset()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                        bmp.recycle()
-                        val bytes = baos.toByteArray()
-                        if (bytes.isNotEmpty()) FmCore.thumbPut(key, bytes)
-                    }
-                    FmCore.thumbFlush()
-                } finally {
-                    Thread.currentThread().priority = prevPri
-                }
             }
         }
     }
@@ -554,8 +535,10 @@ object ThumbEngine {
             BitmapFactory.decodeFile(path, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             var sample = 1
-            while (bounds.outWidth / (sample * 2) >= targetSize &&
-                bounds.outHeight / (sample * 2) >= targetSize
+            while ((bounds.outWidth / (sample * 2) >= targetSize &&
+                    bounds.outHeight / (sample * 2) >= targetSize) ||
+                bounds.outWidth / sample > 2048 ||
+                bounds.outHeight / sample > 2048
             ) {
                 sample *= 2
             }
@@ -563,9 +546,33 @@ object ThumbEngine {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            BitmapFactory.decodeFile(path, opts)
+            val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+            applyExifIfNeeded(path, raw)
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun applyExifIfNeeded(path: String, bmp: Bitmap): Bitmap {
+        return try {
+            val exif = ExifInterface(path)
+            val ori = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            val m = Matrix()
+            when (ori) {
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> { m.setRotate(90f); m.postScale(-1f, 1f) }
+                ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+                ExifInterface.ORIENTATION_TRANSVERSE -> { m.setRotate(270f); m.postScale(-1f, 1f) }
+                ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(270f)
+                else -> return bmp
+            }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            if (rotated !== bmp) bmp.recycle()
+            rotated
+        } catch (_: Throwable) {
+            bmp
         }
     }
 

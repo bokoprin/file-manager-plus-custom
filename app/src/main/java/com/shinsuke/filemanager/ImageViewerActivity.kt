@@ -111,7 +111,8 @@ class ImageViewerActivity : AppCompatActivity() {
             finish()
             return
         }
-        currentPos = ViewerSession.startIndex.coerceIn(0, items.size - 1)
+        val restoredPos = savedInstanceState?.getInt("viewer_pos", ViewerSession.startIndex) ?: ViewerSession.startIndex
+        currentPos = restoredPos.coerceIn(0, items.size - 1)
 
         topBar = findViewById(R.id.topBar)
         bottomBar = findViewById(R.id.bottomBar)
@@ -257,6 +258,11 @@ class ImageViewerActivity : AppCompatActivity() {
         midCache.evictAll()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("viewer_pos", currentPos)
+    }
+
     private fun clearFullDecodeQueue() {
         viewerGen.incrementAndGet()
         viewerLifoQueue.clear()
@@ -266,19 +272,20 @@ class ImageViewerActivity : AppCompatActivity() {
         val item = items.getOrNull(pos) ?: return
         scrubPreview.visibility = View.VISIBLE
         val fKey = keyFor(item)
+        scrubPreview.setTag(R.id.scrubPreview, fKey)
         fullCache.get(fKey)?.let {
-            scrubPreview.tag = fKey
+            scrubPreview.tag = null
             scrubPreview.setImageBitmap(it)
             return
         }
         midCache.get(fKey)?.let {
-            scrubPreview.tag = fKey
+            scrubPreview.tag = null
             scrubPreview.setImageBitmap(it)
             return
         }
         val tKey = thumbKeyFor(item)
-        scrubPreview.tag = fKey
-        val cachedThumb = ThumbEngine.getCached(tKey)
+        scrubPreview.tag = tKey
+        val cachedThumb = ThumbEngine.getCachedOrMicroSync(tKey)
         if (cachedThumb != null) {
             scrubPreview.setImageBitmap(cachedThumb)
         } else {
@@ -287,12 +294,13 @@ class ImageViewerActivity : AppCompatActivity() {
         }
         val mGen = midGen.get()
         midExec.execute {
-            if (mGen != midGen.get() || scrubPreview.tag != fKey) return@execute
+            if (mGen != midGen.get() || scrubPreview.getTag(R.id.scrubPreview) != fKey) return@execute
             val bmp = decodeMid(this, item) ?: return@execute
             midCache.put(fKey, bmp)
-            if (scrubPreview.tag == fKey && draggingStrip) {
+            if (scrubPreview.getTag(R.id.scrubPreview) == fKey && draggingStrip) {
                 scrubPreview.post {
-                    if (scrubPreview.tag == fKey && draggingStrip) {
+                    if (scrubPreview.getTag(R.id.scrubPreview) == fKey && draggingStrip) {
+                        scrubPreview.tag = null
                         scrubPreview.setImageBitmap(bmp)
                     }
                 }
@@ -302,12 +310,10 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun scrollThumbToCenter(pos: Int, smooth: Boolean) {
         if (pos !in items.indices) return
-        val thumbSizePx = (58f * resources.displayMetrics.density).toInt()
-        val offset = ((thumbStrip.width - thumbSizePx) / 2).coerceAtLeast(0)
         if (smooth) {
-            thumbStrip.post { thumbMgr.scrollToPositionWithOffset(pos, offset) }
+            thumbStrip.post { thumbMgr.scrollToPositionWithOffset(pos, 0) }
         } else {
-            thumbMgr.scrollToPositionWithOffset(pos, offset)
+            thumbMgr.scrollToPositionWithOffset(pos, 0)
         }
     }
 
@@ -397,6 +403,7 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun deleteCurrent() {
         val item = items.getOrNull(currentPos) ?: return
+        val targetKey = keyFor(item)
         AlertDialog.Builder(this)
             .setTitle(R.string.confirm_delete)
             .setMessage("${item.name} を削除しますか？")
@@ -416,8 +423,12 @@ class ImageViewerActivity : AppCompatActivity() {
                         }
                     }
                     if (ok) {
-                        fullCache.remove(keyFor(item))
-                        items.removeAt(currentPos)
+                        setResult(RESULT_OK)
+                        fullCache.remove(targetKey)
+                        midCache.remove(targetKey)
+                        val idx = items.indexOfFirst { keyFor(it) == targetKey }
+                        if (idx >= 0) items.removeAt(idx)
+                        ViewerSession.items.removeAll { keyFor(it) == targetKey }
                         if (items.isEmpty()) {
                             finish()
                         } else {
@@ -441,7 +452,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private fun keyFor(item: ViewerItem): String = "${item.id}:${item.path ?: item.uri ?: item.name}"
 
     private fun thumbKeyFor(item: ViewerItem): String =
-        ThumbEngine.mediaKey(MediaBrowserActivity.M_IMAGES, item.id, item.path, item.name)
+        "v3:${MediaBrowserActivity.M_IMAGES}:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.name}"
 
     private fun prefetchAround(pos: Int, dir: Int) {
         val d = if (dir == 0) 1 else dir

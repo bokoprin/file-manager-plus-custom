@@ -1,12 +1,16 @@
 package com.shinsuke.filemanager
 
+import android.Manifest
 import android.content.ContentResolver
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import java.io.File
 
 data class MediaRow(
@@ -25,6 +29,9 @@ data class MediaRow(
 
     @Transient
     var cachedUri: Uri? = null
+
+    val selectionKey: String
+        get() = if (id >= 0) "id:$id" else "p:${path ?: name}"
 }
 
 data class MediaBucket(
@@ -57,6 +64,13 @@ object Media {
 
     fun hasAllAccess(): Boolean =
         Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()
+
+    fun hasAllAccess(ctx: Context): Boolean = if (Build.VERSION.SDK_INT >= 30) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+    }
 
     /** returns longArrayOf(count, totalBytes) or null */
     fun aggregate(ctx: Context, uri: Uri, selection: String? = null, args: Array<String>? = null): LongArray? {
@@ -109,14 +123,16 @@ object Media {
         sortCol: String,
         sortDesc: Boolean,
         firstChunkSize: Int = 240,
+        cancelSignal: CancellationSignal? = null,
         onFirstChunk: (List<MediaRow>) -> Unit
     ): List<MediaRow> {
         val out = ArrayList<MediaRow>()
         var sentFirst = false
         try {
             val dir = if (sortDesc) "DESC" else "ASC"
-            ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir")?.use { c ->
+            ctx.contentResolver.query(uri, cols, selection, args, "$sortCol $dir", cancelSignal)?.use { c ->
                 while (c.moveToNext()) {
+                    if (cancelSignal?.isCanceled == true) break
                     val mtime = normTime(c.getLong(3))
                     val path = c.getString(5)
                     val name = c.getString(1) ?: path?.let { File(it).name } ?: ""

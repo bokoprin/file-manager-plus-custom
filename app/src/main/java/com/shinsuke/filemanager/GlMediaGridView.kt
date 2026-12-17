@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.AttributeSet
+import android.util.Log
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -19,7 +20,10 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLContext
+import javax.microedition.khronos.egl.EGLDisplay
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 
@@ -27,6 +31,8 @@ class GlMediaGridView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : GLSurfaceView(context, attrs), FastScrollTarget {
+
+    private enum class GlState { INIT, READY, FAILED }
 
     private data class VisibleWindow(
         val firstIdx: Int,
@@ -36,18 +42,21 @@ class GlMediaGridView @JvmOverloads constructor(
         val dir: Int
     )
 
-    private class UploadJob(
-        val tileDim: Int,
-        val layers: IntArray,
-        val hashes: LongArray,
-        val hitMask: ByteArray,
-        val count: Int,
-        val buf: ByteBuffer,
-        val epoch: Int
-    )
+    private class UploadJob {
+        var tileDim = 0
+        var count = 0
+        var epoch = 0
+        val layers = IntArray(BATCH_MAX)
+        val hashes = LongArray(BATCH_MAX)
+        val hitMask = ByteArray(BATCH_MAX)
+        val buf: ByteBuffer = ByteBuffer
+            .allocateDirect(BATCH_MAX * MICRO_DIM * MICRO_DIM * 2)
+            .order(ByteOrder.nativeOrder())
+    }
 
     private class LayerPool(private var capacity: Int) {
         private var slotToHash = LongArray(capacity)
+        private var inFlight = BooleanArray(capacity)
         private val hashToLayer = ConcurrentHashMap<Long, Int>(capacity)
         private var cursor = 0
 
@@ -56,8 +65,10 @@ class GlMediaGridView @JvmOverloads constructor(
             capacity = newCap.coerceAtLeast(1)
             if (slotToHash.size != capacity) {
                 slotToHash = LongArray(capacity)
+                inFlight = BooleanArray(capacity)
             } else {
                 slotToHash.fill(0L)
+                inFlight.fill(false)
             }
             hashToLayer.clear()
             cursor = 0
@@ -67,6 +78,7 @@ class GlMediaGridView @JvmOverloads constructor(
         fun clear() {
             hashToLayer.clear()
             slotToHash.fill(0L)
+            inFlight.fill(false)
             cursor = 0
         }
 
@@ -75,23 +87,39 @@ class GlMediaGridView @JvmOverloads constructor(
         fun contains(hash: Long): Boolean = hashToLayer.containsKey(hash)
 
         @Synchronized
-        fun allocLayers(count: Int, outLayers: IntArray) {
+        fun reserveLayers(count: Int, outLayers: IntArray): Int {
             var filled = 0
             for (s in 0 until capacity) {
-                if (slotToHash[s] == 0L) {
+                if (slotToHash[s] == 0L && !inFlight[s]) {
+                    inFlight[s] = true
                     outLayers[filled++] = s
-                    if (filled == count) break
+                    if (filled == count) return filled
                 }
             }
-            while (filled < count) {
+            var scanned = 0
+            while (filled < count && scanned < capacity) {
                 val s = cursor
                 cursor = (cursor + 1) % capacity
+                scanned++
+                if (inFlight[s]) continue
                 val old = slotToHash[s]
                 if (old != 0L) {
                     hashToLayer.remove(old, s)
                     slotToHash[s] = 0L
                 }
+                inFlight[s] = true
                 outLayers[filled++] = s
+            }
+            return filled
+        }
+
+        @Synchronized
+        fun releaseLayers(layers: IntArray, count: Int) {
+            for (i in 0 until count) {
+                val layer = layers[i]
+                if (layer in 0 until capacity) {
+                    inFlight[layer] = false
+                }
             }
         }
 
@@ -99,21 +127,23 @@ class GlMediaGridView @JvmOverloads constructor(
         fun commitHits(hashes: LongArray, layers: IntArray, hitMask: ByteArray, count: Int) {
             for (i in 0 until count) {
                 val layer = layers[i]
+                if (layer !in 0 until capacity) continue
+                inFlight[layer] = false
+                if (hitMask[i].toInt() == 0) continue
                 val old = slotToHash[layer]
                 if (old != 0L) {
                     hashToLayer.remove(old, layer)
                     slotToHash[layer] = 0L
                 }
-                if (hitMask[i].toInt() != 0) {
-                    val h = hashes[i]
-                    slotToHash[layer] = h
-                    hashToLayer[h] = layer
-                }
+                val h = hashes[i]
+                slotToHash[layer] = h
+                hashToLayer[h] = layer
             }
         }
     }
 
     private companion object {
+        const val TAG = "GlMediaGridView"
         const val ULTRA_DIM = 32
         const val ULTRA_LAYERS = 2048
         const val MICRO_DIM = 64
@@ -138,12 +168,14 @@ class GlMediaGridView @JvmOverloads constructor(
     var onScrollChanged: (() -> Unit)? = null
     var onGlInitFailed: (() -> Unit)? = null
     @Volatile private var rendererAttached = false
+    @Volatile private var glState = GlState.INIT
 
     @Volatile private var scrollYPos = 0f
     private var scrollDir = 0
     private val scroller = OverScroller(context)
     private var highSpeed = false
     private var isPinching = false
+    private var wasMultiTouch = false
     private var pinchScale = 1f
     private var lastMoveTimeNs = 0L
 
@@ -158,10 +190,8 @@ class GlMediaGridView @JvmOverloads constructor(
     private val tier0Layers = LayerPool(ULTRA_LAYERS)
     private val tier1Layers = LayerPool(MICRO_LAYERS)
     private val uploadQueue = ConcurrentLinkedQueue<UploadJob>()
-    private val freeDirectBufs = ConcurrentLinkedQueue<ByteBuffer>().apply {
-        repeat(4) {
-            add(ByteBuffer.allocateDirect(BATCH_MAX * MICRO_DIM * MICRO_DIM * 2).order(ByteOrder.nativeOrder()))
-        }
+    private val freeJobs = ConcurrentLinkedQueue<UploadJob>().apply {
+        repeat(4) { add(UploadJob()) }
     }
 
     private val needBuf = ArrayList<Long>(512)
@@ -169,9 +199,7 @@ class GlMediaGridView @JvmOverloads constructor(
 
     private val loaderThread = Thread({
         val appCtx = context.applicationContext
-        val tmpHashes = LongArray(BATCH_MAX)
         val tmpLayers = IntArray(BATCH_MAX)
-        val tmpMask = ByteArray(BATCH_MAX)
         while (!destroyed.get()) {
             try {
                 wakeSem.acquire()
@@ -180,6 +208,7 @@ class GlMediaGridView @JvmOverloads constructor(
                 break
             }
             if (destroyed.get()) break
+            if (glState != GlState.READY) continue
             val w = windowRef.get() ?: continue
             val snapshot = entries
             if (snapshot.isEmpty() || w.gen != dataGen.get()) continue
@@ -200,35 +229,35 @@ class GlMediaGridView @JvmOverloads constructor(
 
             needBuf.clear()
             for (i in from..to) {
-                if (w.gen != dataGen.get()) break
+                if (w.gen != dataGen.get() || glState != GlState.READY) break
                 val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                 val h = ThumbEngine.thumbHash(mode, item.row)
                 if (!tier0Layers.contains(h) && !tier1Layers.contains(h)) {
                     needBuf.add(h)
                 }
             }
-            if (needBuf.isNotEmpty() && w.gen == dataGen.get()) {
-                enqueueMmapBatches(ULTRA_DIM, tier0Layers, needBuf, tmpHashes, tmpLayers, tmpMask, epoch)
+            if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY) {
+                enqueueMmapBatches(ULTRA_DIM, tier0Layers, needBuf, tmpLayers, epoch)
             }
 
-            if (!w.highSpeed && w.gen == dataGen.get()) {
+            if (!w.highSpeed && w.gen == dataGen.get() && glState == GlState.READY) {
                 val visFrom = w.firstIdx.coerceAtLeast(0)
                 val visTo = (w.lastIdx + span * 2).coerceAtMost(snapshot.size - 1)
                 needBuf.clear()
                 needDecodeBuf.clear()
                 for (i in visFrom..visTo) {
-                    if (w.gen != dataGen.get()) break
+                    if (w.gen != dataGen.get() || glState != GlState.READY) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
                     if (!tier1Layers.contains(h)) {
                         needBuf.add(h)
                     }
                 }
-                if (needBuf.isNotEmpty() && w.gen == dataGen.get()) {
-                    enqueueMmapBatches(MICRO_DIM, tier1Layers, needBuf, tmpHashes, tmpLayers, tmpMask, epoch)
+                if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY) {
+                    enqueueMmapBatches(MICRO_DIM, tier1Layers, needBuf, tmpLayers, epoch)
                 }
                 for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
-                    if (w.gen != dataGen.get()) break
+                    if (w.gen != dataGen.get() || glState != GlState.READY) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
                     if (!tier1Layers.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
@@ -256,36 +285,49 @@ class GlMediaGridView @JvmOverloads constructor(
         tileDim: Int,
         pool: LayerPool,
         hashes: List<Long>,
-        @Suppress("UNUSED_PARAMETER") tmpHashes: LongArray,
-        @Suppress("UNUSED_PARAMETER") tmpLayers: IntArray,
-        @Suppress("UNUSED_PARAMETER") tmpMask: ByteArray,
+        tmpLayers: IntArray,
         epoch: Int
     ) {
         var idx = 0
         val n = hashes.size
-        while (idx < n) {
-            val buf = freeDirectBufs.poll() ?: break
+        while (idx < n && glState == GlState.READY) {
+            val job = freeJobs.poll() ?: break
             val count = (n - idx).coerceAtMost(BATCH_MAX)
-            val bHashes = LongArray(count)
-            val bMask = ByteArray(count)
-            for (i in 0 until count) bHashes[i] = hashes[idx + i]
-            buf.clear()
-            val hits = FmCore.fillDirectBufferFromMmap(bHashes, tileDim, buf, bMask)
+            for (i in 0 until count) job.hashes[i] = hashes[idx + i]
+            job.buf.clear()
+
+            val hArr = if (count == BATCH_MAX) job.hashes else job.hashes.copyOf(count)
+            val mArr = if (count == BATCH_MAX) job.hitMask else ByteArray(count)
+            val hits = FmCore.fillDirectBufferFromMmap(hArr, tileDim, job.buf, mArr)
+            if (count < BATCH_MAX) {
+                System.arraycopy(mArr, 0, job.hitMask, 0, count)
+            }
             if (hits <= 0) {
-                freeDirectBufs.offer(buf)
+                freeJobs.offer(job)
                 idx += count
                 continue
             }
-            val bLayers = IntArray(hits)
-            pool.allocLayers(hits, bLayers)
-            val assignedLayers = IntArray(count)
+            val reserved = pool.reserveLayers(hits, tmpLayers)
+            if (reserved <= 0) {
+                freeJobs.offer(job)
+                break
+            }
             var li = 0
             for (i in 0 until count) {
-                if (bMask[i].toInt() != 0) {
-                    assignedLayers[i] = bLayers[li++]
+                if (job.hitMask[i].toInt() != 0) {
+                    if (li < reserved) {
+                        job.layers[i] = tmpLayers[li++]
+                    } else {
+                        job.hitMask[i] = 0
+                    }
+                } else {
+                    job.layers[i] = -1
                 }
             }
-            uploadQueue.offer(UploadJob(tileDim, assignedLayers, bHashes, bMask, count, buf, epoch))
+            job.tileDim = tileDim
+            job.count = count
+            job.epoch = epoch
+            uploadQueue.offer(job)
             if (rendererAttached) requestRender()
             idx += count
         }
@@ -306,7 +348,9 @@ class GlMediaGridView @JvmOverloads constructor(
         private var viewH = 1
         private val bgColor: Int = run {
             val tv = android.util.TypedValue()
-            if (context.theme.resolveAttribute(android.R.attr.colorBackground, tv, true) && tv.type in android.util.TypedValue.TYPE_FIRST_COLOR_INT..android.util.TypedValue.TYPE_LAST_COLOR_INT) {
+            if (context.theme.resolveAttribute(android.R.attr.colorBackground, tv, true) &&
+                tv.type in android.util.TypedValue.TYPE_FIRST_COLOR_INT..android.util.TypedValue.TYPE_LAST_COLOR_INT
+            ) {
                 tv.data
             } else {
                 0xFF121212.toInt()
@@ -318,13 +362,21 @@ class GlMediaGridView @JvmOverloads constructor(
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
 
+        private fun failInit(msg: String) {
+            Log.w(TAG, msg)
+            if (program != 0) {
+                GLES30.glDeleteProgram(program)
+                program = 0
+            }
+            glState = GlState.FAILED
+            post { onGlInitFailed?.invoke() }
+        }
+
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-            glEpoch.incrementAndGet()
-            tier0Layers.clear()
-            tier1Layers.clear()
+            glState = GlState.INIT
             while (true) {
                 val job = uploadQueue.poll() ?: break
-                freeDirectBufs.offer(job.buf)
+                freeJobs.offer(job)
             }
 
             GLES30.glClearColor(
@@ -388,6 +440,12 @@ class GlMediaGridView @JvmOverloads constructor(
 
             val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSrc)
             val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSrc)
+            if (vs == 0 || fs == 0) {
+                if (vs != 0) GLES30.glDeleteShader(vs)
+                if (fs != 0) GLES30.glDeleteShader(fs)
+                failInit("Shader compile failed")
+                return
+            }
             program = GLES30.glCreateProgram()
             GLES30.glAttachShader(program, vs)
             GLES30.glAttachShader(program, fs)
@@ -398,8 +456,8 @@ class GlMediaGridView @JvmOverloads constructor(
             val linkStatus = IntArray(1)
             GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, linkStatus, 0)
             if (program == 0 || linkStatus[0] == 0) {
-                program = 0
-                post { onGlInitFailed?.invoke() }
+                val log = if (program != 0) GLES30.glGetProgramInfoLog(program) else ""
+                failInit("Program link failed: $log")
                 return
             }
 
@@ -457,12 +515,15 @@ class GlMediaGridView @JvmOverloads constructor(
 
             initTexArray(texUltra, ULTRA_DIM, uLayers)
             initTexArray(texMicro, MICRO_DIM, mLayers)
-            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
-                program = 0
-                post { onGlInitFailed?.invoke() }
+            val err = GLES30.glGetError()
+            if (err != GLES30.GL_NO_ERROR) {
+                failInit("Texture init GL error: $err")
                 return
             }
-            updateVisibleWindow()
+
+            glEpoch.incrementAndGet()
+            glState = GlState.READY
+            post { updateVisibleWindow() }
         }
 
         private fun initTexArray(texId: Int, dim: Int, layers: Int) {
@@ -476,8 +537,16 @@ class GlMediaGridView @JvmOverloads constructor(
 
         private fun compileShader(type: Int, src: String): Int {
             val s = GLES30.glCreateShader(type)
+            if (s == 0) return 0
             GLES30.glShaderSource(s, src)
             GLES30.glCompileShader(s)
+            val status = IntArray(1)
+            GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.w(TAG, "Shader compile error: ${GLES30.glGetShaderInfoLog(s)}")
+                GLES30.glDeleteShader(s)
+                return 0
+            }
             return s
         }
 
@@ -488,7 +557,7 @@ class GlMediaGridView @JvmOverloads constructor(
         }
 
         override fun onDrawFrame(gl: GL10?) {
-            if (program == 0) {
+            if (program == 0 || glState != GlState.READY) {
                 GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
                 return
             }
@@ -496,14 +565,14 @@ class GlMediaGridView @JvmOverloads constructor(
             var uploadedTiles = 0
             while (uploadedTiles < 64) {
                 val job = uploadQueue.poll() ?: break
+                val isUltra = job.tileDim == ULTRA_DIM
+                val pool = if (isUltra) tier0Layers else tier1Layers
                 if (job.epoch == curEpoch) {
-                    val isUltra = job.tileDim == ULTRA_DIM
                     val texId = if (isUltra) texUltra else texMicro
                     val itemBytes = job.tileDim * job.tileDim * 2
-                    val pool = if (isUltra) tier0Layers else tier1Layers
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, texId)
                     for (i in 0 until job.count) {
-                        if (job.hitMask[i].toInt() == 0) continue
+                        if (job.hitMask[i].toInt() == 0 || job.layers[i] < 0) continue
                         job.buf.limit((i + 1) * itemBytes)
                         job.buf.position(i * itemBytes)
                         GLES30.glTexSubImage3D(
@@ -522,9 +591,11 @@ class GlMediaGridView @JvmOverloads constructor(
                         uploadedTiles++
                     }
                     pool.commitHits(job.hashes, job.layers, job.hitMask, job.count)
+                } else {
+                    pool.releaseLayers(job.layers, job.count)
                 }
                 job.buf.clear()
-                freeDirectBufs.offer(job.buf)
+                freeJobs.offer(job)
             }
             if (uploadQueue.isNotEmpty()) {
                 requestRender()
@@ -565,8 +636,7 @@ class GlMediaGridView @JvmOverloads constructor(
                             layer = l0.toFloat()
                         }
                     }
-                    val rk = if (row.id >= 0) "id:${row.id}" else "p:${row.path ?: row.name}"
-                    if (selectedKeys.contains(rk)) tierMode = tierMode or 4
+                    if (selectedKeys.contains(row.selectionKey)) tierMode = tierMode or 4
 
                     val base = instCount * FLOATS_PER_INSTANCE
                     instanceFloats[base] = padH + c * cs + cellGap
@@ -679,6 +749,29 @@ class GlMediaGridView @JvmOverloads constructor(
 
     init {
         setEGLContextClientVersion(3)
+        setEGLContextFactory(object : EGLContextFactory {
+            private val EGL_CONTEXT_CLIENT_VERSION = 0x3098
+            override fun createContext(egl: EGL10, display: EGLDisplay, eglConfig: EGLConfig): EGLContext? {
+                val attribList = intArrayOf(EGL_CONTEXT_CLIENT_VERSION, 3, EGL10.EGL_NONE)
+                val ctx = try {
+                    egl.eglCreateContext(display, eglConfig, EGL10.EGL_NO_CONTEXT, attribList)
+                } catch (_: Throwable) {
+                    EGL10.EGL_NO_CONTEXT
+                }
+                if (ctx == null || ctx === EGL10.EGL_NO_CONTEXT) {
+                    glState = GlState.FAILED
+                    post { onGlInitFailed?.invoke() }
+                    return EGL10.EGL_NO_CONTEXT
+                }
+                return ctx
+            }
+
+            override fun destroyContext(egl: EGL10, display: EGLDisplay, context: EGLContext) {
+                if (context !== EGL10.EGL_NO_CONTEXT) {
+                    egl.eglDestroyContext(display, context)
+                }
+            }
+        })
         preserveEGLContextOnPause = true
         setRenderer(renderer)
         renderMode = RENDERMODE_WHEN_DIRTY
@@ -743,8 +836,9 @@ class GlMediaGridView @JvmOverloads constructor(
     private fun hitTestRow(x: Float, y: Float): MediaRow? {
         val rh = rowHeight()
         if (rh <= 0f || entries.isEmpty()) return null
-        val col = ((x - padH) / rh).toInt().coerceIn(0, span - 1)
-        val row = ((y + scrollYPos) / rh).toInt()
+        val col = kotlin.math.floor((x - padH) / rh).toInt()
+        val row = kotlin.math.floor((y + scrollYPos) / rh).toInt()
+        if (col !in 0 until span || row < 0) return null
         val idx = row * span + col
         return (entries.getOrNull(idx) as? GridEntry.MediaItem)?.row
     }
@@ -786,15 +880,34 @@ class GlMediaGridView @JvmOverloads constructor(
         requestRender()
     }
 
+    override fun onVisibilityChanged(changedView: android.view.View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) {
+            setHighSpeedMode(false)
+        } else {
+            inFlightDecodes.clear()
+            updateVisibleWindow()
+            requestRender()
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             isPinching = false
+            wasMultiTouch = false
             pinchScale = 1f
         }
         scaleDetector.onTouchEvent(event)
-        if (event.pointerCount >= 2 || isPinching) {
+        if (event.pointerCount >= 2 || isPinching || wasMultiTouch) {
+            if (!wasMultiTouch) {
+                wasMultiTouch = true
+                val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                gestureDetector.onTouchEvent(cancel)
+                cancel.recycle()
+            }
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
                 isPinching = false
+                wasMultiTouch = false
             }
             return true
         }
@@ -828,6 +941,7 @@ class GlMediaGridView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        setHighSpeedMode(false)
         destroyed.set(true)
         wakeSem.release()
         loaderThread.interrupt()

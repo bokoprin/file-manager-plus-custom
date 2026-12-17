@@ -73,8 +73,13 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private lateinit var recycler: RecyclerView
     private lateinit var virtualGrid: VirtualMediaGridView
-    private lateinit var glGrid: GlMediaGridView
+    private lateinit var glGridStub: android.view.ViewStub
+    private var glGrid: GlMediaGridView? = null
     private lateinit var fastScroller: FastScrollerView
+    private var pendingRestoreBucketId: String? = null
+    private var pendingRestorePos: Int = 0
+    private val loadGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private var queryCancelSignal: android.os.CancellationSignal? = null
     private lateinit var loadingView: ProgressBar
     private lateinit var emptyBox: View
     private lateinit var emptyView: TextView
@@ -96,6 +101,24 @@ class MediaBrowserActivity : AppCompatActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { reload() }
 
+    private val viewerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == RESULT_OK) {
+            MediaCache.invalidateAll()
+            reload()
+        }
+    }
+
+    private val deleteReqLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        if (res.resultCode == RESULT_OK) {
+            MediaCache.invalidateAll()
+            reload()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_media)
@@ -104,7 +127,10 @@ class MediaBrowserActivity : AppCompatActivity() {
         supportActionBar?.setHomeAsUpIndicator(R.drawable.ic_arrow_back)
 
         mode = intent.getIntExtra(EXTRA_MODE, M_IMAGES)
-        showFolders = supportsFolders()
+        showFolders = savedInstanceState?.getBoolean("show_folders", supportsFolders()) ?: supportsFolders()
+        query = savedInstanceState?.getString("query", "") ?: ""
+        pendingRestoreBucketId = savedInstanceState?.getString("bucket_id")
+        pendingRestorePos = savedInstanceState?.getInt("scroll_pos", 0) ?: 0
 
         recycler = findViewById(R.id.list)
         recycler.itemAnimator = null
@@ -118,19 +144,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         virtualGrid.onScrollChanged = {
             if (useVirtualGrid()) fastScroller.onExternalScrollChanged()
         }
-        glGrid = findViewById(R.id.glGrid)
-        glGrid.onItemClick = { row -> onClickRow(row) }
-        glGrid.onItemLongClick = { row -> startSelection(row) }
-        glGrid.onPinchSpanDelta = { delta -> changeGridSpan(delta) }
-        glGrid.onScrollChanged = {
-            if (useGlGrid()) fastScroller.onExternalScrollChanged()
-        }
-        glGrid.onGlInitFailed = {
-            if (!glFallback) {
-                glFallback = true
-                reload()
-            }
-        }
+        glGridStub = findViewById(R.id.glGridStub)
         loadingView = findViewById(R.id.loading)
         emptyBox = findViewById(R.id.emptyBox)
         emptyView = findViewById(R.id.empty)
@@ -192,14 +206,14 @@ class MediaBrowserActivity : AppCompatActivity() {
             ThumbEngine.setFastScrolling(dragging)
             ThumbEngine.setScrolling(dragging)
             when {
-                useGlGrid() -> glGrid.setExternalFastScrolling(dragging)
+                useGlGrid() -> glGrid?.setExternalFastScrolling(dragging)
                 useVirtualGrid() -> virtualGrid.setExternalFastScrolling(dragging)
                 !dragging -> refreshVisibleAndPrefetch(forceDiskDecode = true)
             }
         }
         fastScroller.onDragIdle = {
             when {
-                useGlGrid() -> glGrid.setExternalFastScrolling(false)
+                useGlGrid() -> glGrid?.setExternalFastScrolling(false)
                 useVirtualGrid() -> virtualGrid.setExternalFastScrolling(false)
                 else -> refreshVisibleAndPrefetch(forceDiskDecode = true)
             }
@@ -281,18 +295,18 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private fun hasMediaPermission(): Boolean {
-        if (Media.hasAllAccess()) return true
-        val perm = if (Build.VERSION.SDK_INT >= 33) {
-            when (mode) {
-                M_IMAGES -> Manifest.permission.READ_MEDIA_IMAGES
-                M_VIDEOS -> Manifest.permission.READ_MEDIA_VIDEO
-                M_AUDIO -> Manifest.permission.READ_MEDIA_AUDIO
-                else -> Manifest.permission.READ_MEDIA_IMAGES
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (Media.hasAllAccess(this)) return true
+            return when (mode) {
+                M_IMAGES -> ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+                M_VIDEOS -> ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+                M_AUDIO -> ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+                else -> ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
             }
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        return ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 30 && Media.hasAllAccess(this)) return true
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun ensureMediaPermission() {
@@ -471,6 +485,46 @@ class MediaBrowserActivity : AppCompatActivity() {
         (am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x30000
     }
 
+    private fun ensureGlGrid(): GlMediaGridView {
+        glGrid?.let { return it }
+        val view = glGridStub.inflate() as GlMediaGridView
+        view.onItemClick = { row -> onClickRow(row) }
+        view.onItemLongClick = { row -> startSelection(row) }
+        view.onPinchSpanDelta = { delta -> changeGridSpan(delta) }
+        view.onScrollChanged = {
+            if (useGlGrid()) fastScroller.onExternalScrollChanged()
+        }
+        view.onGlInitFailed = {
+            if (!glFallback) {
+                glFallback = true
+                reload()
+            }
+        }
+        glGrid = view
+        return view
+    }
+
+    private fun hideGlGrid() {
+        glGrid?.let { g ->
+            if (g.visibility == View.VISIBLE) g.onPause()
+            g.visibility = View.GONE
+        }
+    }
+
+    private fun currentScrollIndex(): Int = when {
+        useGlGrid() -> glGrid?.firstVisibleItemIndex() ?: 0
+        useVirtualGrid() -> virtualGrid.firstVisibleItemIndex()
+        else -> (recycler.layoutManager as? LinearLayoutManager)?.findFirstVisibleItemPosition()?.coerceAtLeast(0) ?: 0
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("show_folders", showFolders)
+        outState.putString("query", query)
+        outState.putString("bucket_id", currentBucket?.bucketId)
+        outState.putInt("scroll_pos", currentScrollIndex())
+    }
+
     private fun useGlGrid(): Boolean =
         !isShowingFolderList() && isGridCategory() && gridSpanForFiles() >= 5 && !Prefs.showDateHeaders && gles3Supported && !glFallback
 
@@ -478,8 +532,6 @@ class MediaBrowserActivity : AppCompatActivity() {
         !isShowingFolderList() && isGridCategory() && gridSpanForFiles() >= 2 && !useGlGrid()
 
     private fun changeGridSpan(stepDelta: Int) {
-        val wasGl = useGlGrid()
-        val wasVirtual = useVirtualGrid()
         val curSpan = Prefs.mediaGridSpan
         var idx = spanSteps.indexOfFirst { it >= curSpan }
         if (idx < 0) idx = spanSteps.size - 1
@@ -487,55 +539,66 @@ class MediaBrowserActivity : AppCompatActivity() {
         val newSpan = spanSteps[nextIdx]
         if (newSpan == curSpan) return
 
-        val firstPos = when {
-            wasGl -> glGrid.firstVisibleItemIndex()
-            wasVirtual -> virtualGrid.firstVisibleItemIndex()
-            else -> (recycler.layoutManager as? LinearLayoutManager)?.findFirstVisibleItemPosition()?.coerceAtLeast(0) ?: 0
-        }
+        val firstPos = currentScrollIndex()
         Prefs.mediaGridSpan = newSpan
-        val nowGl = useGlGrid()
-        val nowVirtual = useVirtualGrid()
+        applyRenderMode(firstPos)
+    }
 
-        if (nowGl) {
-            recycler.visibility = View.GONE
+    private fun applyRenderMode(scrollToPos: Int = -1) {
+        if (isShowingFolderList()) {
             virtualGrid.visibility = View.GONE
-            glGrid.visibility = View.VISIBLE
-            glGrid.onResume()
-            fastScroller.attach(glGrid, fastScrollLabelProvider)
-            glGrid.setData(ArrayList(displayEntries), mode, newSpan, selected.keys.toSet())
-            glGrid.post { glGrid.scrollToItemIndex(firstPos) }
-        } else if (nowVirtual) {
-            recycler.visibility = View.GONE
-            if (glGrid.visibility == View.VISIBLE) glGrid.onPause()
-            glGrid.visibility = View.GONE
-            virtualGrid.visibility = View.VISIBLE
-            fastScroller.attach(virtualGrid, fastScrollLabelProvider)
-            virtualGrid.setData(
-                ArrayList(displayEntries),
-                mode,
-                newSpan,
-                selected.keys.toSet(),
-                !Prefs.hideFileName && newSpan < 5
-            )
-            virtualGrid.post { virtualGrid.scrollToItemIndex(firstPos) }
-        } else {
-            virtualGrid.visibility = View.GONE
-            if (glGrid.visibility == View.VISIBLE) glGrid.onPause()
-            glGrid.visibility = View.GONE
+            hideGlGrid()
             recycler.visibility = View.VISIBLE
             fastScroller.attach(recycler, fastScrollLabelProvider)
-            val lm = recycler.layoutManager as? GridLayoutManager
-            if (lm != null && recycler.adapter === mediaAdapter) {
-                lm.spanCount = newSpan
-                mediaAdapter.notifyDataSetChanged()
-                lm.scrollToPositionWithOffset(firstPos, 0)
-            } else {
-                recycler.layoutManager = GridLayoutManager(this, newSpan)
-                recycler.adapter = mediaAdapter
-                mediaAdapter.submit(ArrayList(displayEntries))
-                (recycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(firstPos, 0)
+            val span = gridSpanForFolders()
+            recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
+            recycler.adapter = folderAdapter
+            return
+        }
+        val span = gridSpanForFiles()
+        when {
+            useGlGrid() -> {
+                recycler.visibility = View.GONE
+                virtualGrid.visibility = View.GONE
+                val g = ensureGlGrid()
+                g.visibility = View.VISIBLE
+                g.onResume()
+                fastScroller.attach(g, fastScrollLabelProvider)
+                g.setData(ArrayList(displayEntries), mode, span, selected.keys.toSet())
+                if (scrollToPos >= 0) g.post { g.scrollToItemIndex(scrollToPos) }
             }
-            prefetchVisibleRange()
+            useVirtualGrid() -> {
+                recycler.visibility = View.GONE
+                hideGlGrid()
+                virtualGrid.visibility = View.VISIBLE
+                fastScroller.attach(virtualGrid, fastScrollLabelProvider)
+                virtualGrid.setData(
+                    ArrayList(displayEntries),
+                    mode,
+                    span,
+                    selected.keys.toSet(),
+                    !Prefs.hideFileName && span < 5
+                )
+                if (scrollToPos >= 0) virtualGrid.post { virtualGrid.scrollToItemIndex(scrollToPos) }
+            }
+            else -> {
+                virtualGrid.visibility = View.GONE
+                hideGlGrid()
+                recycler.visibility = View.VISIBLE
+                fastScroller.attach(recycler, fastScrollLabelProvider)
+                val lm = recycler.layoutManager as? GridLayoutManager
+                if (lm != null && recycler.adapter === mediaAdapter && lm.spanCount == span) {
+                    mediaAdapter.notifyDataSetChanged()
+                } else {
+                    recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
+                    recycler.adapter = mediaAdapter
+                    mediaAdapter.submit(ArrayList(displayEntries))
+                }
+                if (scrollToPos >= 0) {
+                    (recycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(scrollToPos, 0)
+                }
+                prefetchVisibleRange()
+            }
         }
     }
 
@@ -544,21 +607,24 @@ class MediaBrowserActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updatePasteBar()
-        if (::glGrid.isInitialized && glGrid.visibility == View.VISIBLE) {
-            glGrid.onResume()
+        glGrid?.let { g ->
+            if (g.visibility == View.VISIBLE) g.onResume()
         }
     }
 
     override fun onPause() {
         super.onPause()
-        if (::glGrid.isInitialized && glGrid.visibility == View.VISIBLE) {
-            glGrid.onPause()
+        ThumbEngine.resetScrollingState()
+        glGrid?.let { g ->
+            if (g.visibility == View.VISIBLE) g.onPause()
         }
         FmCore.thumbFlush()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        queryCancelSignal?.cancel()
+        ThumbEngine.resetScrollingState()
         ThumbEngine.cancelWarmup()
     }
 
@@ -640,6 +706,8 @@ class MediaBrowserActivity : AppCompatActivity() {
     }
 
     private fun reload() {
+        loadGen.incrementAndGet()
+        queryCancelSignal?.cancel()
         loadJob?.cancel()
         actionMode?.finish()
         ThumbEngine.cancelWarmup()
@@ -647,39 +715,10 @@ class MediaBrowserActivity : AppCompatActivity() {
         updateHeader()
         updatePasteBar()
         emptyBox.visibility = View.GONE
+        applyRenderMode()
         if (isShowingFolderList()) {
-            virtualGrid.visibility = View.GONE
-            if (glGrid.visibility == View.VISIBLE) glGrid.onPause()
-            glGrid.visibility = View.GONE
-            recycler.visibility = View.VISIBLE
-            fastScroller.attach(recycler, fastScrollLabelProvider)
-            val span = gridSpanForFolders()
-            recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
-            recycler.adapter = folderAdapter
             fetchFolders()
-        } else if (useGlGrid()) {
-            recycler.visibility = View.GONE
-            virtualGrid.visibility = View.GONE
-            glGrid.visibility = View.VISIBLE
-            glGrid.onResume()
-            fastScroller.attach(glGrid, fastScrollLabelProvider)
-            fetchAllMedia()
-        } else if (useVirtualGrid()) {
-            recycler.visibility = View.GONE
-            if (glGrid.visibility == View.VISIBLE) glGrid.onPause()
-            glGrid.visibility = View.GONE
-            virtualGrid.visibility = View.VISIBLE
-            fastScroller.attach(virtualGrid, fastScrollLabelProvider)
-            fetchAllMedia()
         } else {
-            virtualGrid.visibility = View.GONE
-            if (glGrid.visibility == View.VISIBLE) glGrid.onPause()
-            glGrid.visibility = View.GONE
-            recycler.visibility = View.VISIBLE
-            fastScroller.attach(recycler, fastScrollLabelProvider)
-            val span = gridSpanForFiles()
-            recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
-            recycler.adapter = mediaAdapter
             fetchAllMedia()
         }
     }
@@ -720,16 +759,27 @@ class MediaBrowserActivity : AppCompatActivity() {
             if (currentBucket?.isFallbackDir == true) sortRows(filteredRows)
             buildDisplayEntries()
             val span = gridSpanForFiles()
+            val restorePos = if (pendingRestorePos > 0) pendingRestorePos.also { pendingRestorePos = 0 } else -1
             when {
-                useGlGrid() -> glGrid.setData(ArrayList(displayEntries), mode, span, selected.keys.toSet())
-                useVirtualGrid() -> virtualGrid.setData(
-                    ArrayList(displayEntries),
-                    mode,
-                    span,
-                    selected.keys.toSet(),
-                    !Prefs.hideFileName && span < 5
-                )
-                else -> mediaAdapter.submit(ArrayList(displayEntries))
+                useGlGrid() -> {
+                    val g = ensureGlGrid()
+                    g.setData(ArrayList(displayEntries), mode, span, selected.keys.toSet())
+                    if (restorePos > 0) g.post { g.scrollToItemIndex(restorePos) }
+                }
+                useVirtualGrid() -> {
+                    virtualGrid.setData(
+                        ArrayList(displayEntries),
+                        mode,
+                        span,
+                        selected.keys.toSet(),
+                        !Prefs.hideFileName && span < 5
+                    )
+                    if (restorePos > 0) virtualGrid.post { virtualGrid.scrollToItemIndex(restorePos) }
+                }
+                else -> {
+                    mediaAdapter.submit(ArrayList(displayEntries))
+                    if (restorePos > 0) (recycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(restorePos, 0)
+                }
             }
             showEmpty(filteredRows.isEmpty())
         }
@@ -782,6 +832,7 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private fun fetchFolders() {
         loadJob?.cancel()
+        val myGen = loadGen.get()
         val key = MediaCache.bucketsKey(mode, Prefs.showHidden)
         val cached = MediaCache.buckets[key]
         if (cached != null) {
@@ -790,6 +841,14 @@ class MediaBrowserActivity : AppCompatActivity() {
             allBuckets.addAll(cached)
             applyFilter()
             updateHeader()
+            pendingRestoreBucketId?.let { bid ->
+                pendingRestoreBucketId = null
+                cached.firstOrNull { it.bucketId == bid }?.let { b ->
+                    currentBucket = b
+                    reload()
+                    return
+                }
+            }
         } else {
             loadingView.visibility = View.VISIBLE
         }
@@ -797,6 +856,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             val res = withContext(Dispatchers.IO) {
                 Media.queryBuckets(this@MediaBrowserActivity, baseUri(), mode, Prefs.showHidden)
             }
+            if (myGen != loadGen.get()) return@launch
             MediaCache.buckets[key] = res
             loadingView.visibility = View.GONE
             if (cached == null || res != allBuckets) {
@@ -804,12 +864,22 @@ class MediaBrowserActivity : AppCompatActivity() {
                 allBuckets.addAll(res)
                 applyFilter()
                 updateHeader()
+                pendingRestoreBucketId?.let { bid ->
+                    pendingRestoreBucketId = null
+                    res.firstOrNull { it.bucketId == bid }?.let { b ->
+                        currentBucket = b
+                        reload()
+                        return@launch
+                    }
+                }
             }
         }
     }
 
     private fun fetchAllMedia() {
         loadJob?.cancel()
+        val myGen = loadGen.get()
+        val cancelSig = android.os.CancellationSignal().also { queryCancelSignal = it }
         val b = currentBucket
         val key = MediaCache.rowsKey(
             mode,
@@ -829,7 +899,10 @@ class MediaBrowserActivity : AppCompatActivity() {
         } else {
             allRows.clear()
             filteredRows.clear()
+            displayEntries.clear()
             mediaAdapter.submit(emptyList())
+            virtualGrid.setData(emptyList(), mode, gridSpanForFiles(), emptySet(), false)
+            glGrid?.setData(emptyList(), mode, gridSpanForFiles(), emptySet())
             loadingView.visibility = View.VISIBLE
         }
         loadJob = lifecycleScope.launch {
@@ -838,9 +911,9 @@ class MediaBrowserActivity : AppCompatActivity() {
                     Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
                 } else {
                     val ms = if (cached == null && mode != M_RECENT) {
-                        queryAllRowsStreaming { firstChunk ->
+                        queryAllRowsStreaming(cancelSig) { firstChunk ->
                             runOnUiThread {
-                                if (!isFinishing && !isDestroyed && allRows.isEmpty()) {
+                                if (!isFinishing && !isDestroyed && myGen == loadGen.get() && allRows.isEmpty()) {
                                     loadingView.visibility = View.GONE
                                     allRows.addAll(firstChunk)
                                     applyFilter()
@@ -850,7 +923,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                     } else {
                         queryAllRows()
                     }
-                    if (ms.isEmpty() && b?.samplePath != null && Media.hasAllAccess()) {
+                    if (ms.isEmpty() && b?.samplePath != null && Media.hasAllAccess(this@MediaBrowserActivity)) {
                         val parent = File(b.samplePath).parentFile
                         if (parent != null && parent.isDirectory) {
                             Media.queryFallbackFiles(parent.absolutePath, mode, Prefs.showHidden)
@@ -858,6 +931,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                     } else ms
                 }
             }
+            if (myGen != loadGen.get() || cancelSig.isCanceled) return@launch
             MediaCache.rows[key] = batch
             loadingView.visibility = View.GONE
             if (cached == null || batch != allRows) {
@@ -871,7 +945,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             if (mode == M_IMAGES && allRows.isNotEmpty()) {
                 val warmItems = allRows.mapNotNull { r ->
                     val p = r.path
-                    if (p != null) ThumbEngine.mediaKey(mode, r.id, p, r.name) to p else null
+                    if (p != null) ThumbEngine.thumbKey(mode, r) to p else null
                 }
                 if (warmItems.isNotEmpty()) ThumbEngine.startWarmup(warmItems)
             }
@@ -912,7 +986,10 @@ class MediaBrowserActivity : AppCompatActivity() {
         return Media.queryAll(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, limit)
     }
 
-    private fun queryAllRowsStreaming(onFirstChunk: (List<MediaRow>) -> Unit): List<MediaRow> {
+    private fun queryAllRowsStreaming(
+        cancelSignal: android.os.CancellationSignal,
+        onFirstChunk: (List<MediaRow>) -> Unit
+    ): List<MediaRow> {
         val uri = baseUri()
         var sel: String? = null
         var args: Array<String>? = null
@@ -925,7 +1002,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             sel = d.first
             args = d.second
         }
-        return Media.queryAllStreaming(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, 240, onFirstChunk)
+        return Media.queryAllStreaming(this, uri, sel, args, sortColumn(), !Prefs.mediaSortAsc, 240, cancelSignal, onFirstChunk)
     }
 
     private fun showViewOptionsDialog() {
@@ -1021,7 +1098,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         return FileProvider.getUriForFile(this, "$packageName.fileprovider", File(p))
     }
 
-    private fun rowKey(row: MediaRow): String = "${row.id}:${row.path ?: row.name}"
+    private fun rowKey(row: MediaRow): String = row.selectionKey
 
     private fun onClickRow(row: MediaRow) {
         if (actionMode != null) {
@@ -1054,7 +1131,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         btnActRename.alpha = if (single) 1f else 0.4f
         val keys = selected.keys.toSet()
         virtualGrid.setSelectedKeys(keys)
-        glGrid.setSelectedKeys(keys)
+        glGrid?.setSelectedKeys(keys)
     }
 
     private fun updatePasteBar() {
@@ -1113,10 +1190,12 @@ class MediaBrowserActivity : AppCompatActivity() {
                     if (target.exists()) {
                         Util.toast(this, "同名のファイルが存在します")
                     } else if (FmCore.rename(file.absolutePath, target.absolutePath)) {
-                        MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath, target.absolutePath), null, null)
-                        MediaCache.invalidateMode(mode)
                         actionMode?.finish()
-                        reload()
+                        lifecycleScope.launch {
+                            scanAndWait(arrayOf(file.absolutePath, target.absolutePath))
+                            MediaCache.invalidateAll()
+                            reload()
+                        }
                     } else {
                         Util.toast(this, "名前変更に失敗")
                     }
@@ -1160,6 +1239,16 @@ class MediaBrowserActivity : AppCompatActivity() {
         return sample?.let { File(it).parentFile }
     }
 
+    private suspend fun scanAndWait(paths: Array<String>) {
+        if (paths.isEmpty()) return
+        val pending = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val rem = java.util.concurrent.atomic.AtomicInteger(paths.size)
+        MediaScannerConnection.scanFile(this, paths, null) { _, _ ->
+            if (rem.decrementAndGet() <= 0) pending.complete(Unit)
+        }
+        kotlinx.coroutines.withTimeoutOrNull(800L) { pending.await() }
+    }
+
     private fun executePaste() {
         val dstDir = currentDirForPaste()
         if (dstDir == null || !dstDir.isDirectory) {
@@ -1173,6 +1262,22 @@ class MediaBrowserActivity : AppCompatActivity() {
             return
         }
         val move = FileClipboard.isMove
+        val hasConflicts = files.any { File(dstDir, it.name).exists() }
+        if (hasConflicts) {
+            val opts = arrayOf("自動連番して残す (推奨)", "上書きする", "同名ファイルをスキップ")
+            AlertDialog.Builder(this)
+                .setTitle("同名ファイルが存在します")
+                .setItems(opts) { _, which ->
+                    runPasteWithMode(dstDir, files, move, which)
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        } else {
+            runPasteWithMode(dstDir, files, move, 0)
+        }
+    }
+
+    private fun runPasteWithMode(dstDir: File, files: List<File>, move: Boolean, conflictMode: Int) {
         val view = layoutInflater.inflate(R.layout.dialog_progress, null)
         val pb = view.findViewById<ProgressBar>(R.id.pb)
         val tv = view.findViewById<TextView>(R.id.tv)
@@ -1185,15 +1290,15 @@ class MediaBrowserActivity : AppCompatActivity() {
             .create()
         dlg.show()
         lifecycleScope.launch {
-            val ok = if (move) FileOps.move(files, dstDir) { _, _ -> } else FileOps.copy(files, dstDir) { _, _ -> }
+            val ok = if (move) FileOps.moveWithMode(files, dstDir, conflictMode) else FileOps.copyWithMode(files, dstDir, conflictMode)
             val scanPaths = ArrayList<String>()
             files.forEach { src ->
                 scanPaths.add(src.absolutePath)
                 scanPaths.add(File(dstDir, src.name).absolutePath)
             }
-            MediaScannerConnection.scanFile(this@MediaBrowserActivity, scanPaths.toTypedArray(), null, null)
+            scanAndWait(scanPaths.toTypedArray())
             DirCache.clear()
-            MediaCache.invalidateMode(mode)
+            MediaCache.invalidateAll()
             FileClipboard.clear()
             dlg.dismiss()
             updatePasteBar()
@@ -1227,7 +1332,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             selectionBar.visibility = View.GONE
             updatePasteBar()
             virtualGrid.setSelectedKeys(emptySet())
-            glGrid.setSelectedKeys(emptySet())
+            glGrid?.setSelectedKeys(emptySet())
             mediaAdapter.notifyDataSetChanged()
         }
     }
@@ -1240,7 +1345,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 ViewerSession.items.add(ViewerItem(it.id, it.name, it.path, u, it.size, it.mtime, it.mime))
             }
             ViewerSession.startIndex = filteredRows.indexOfFirst { rowKey(it) == rowKey(row) }.coerceAtLeast(0)
-            startActivity(Intent(this, ImageViewerActivity::class.java))
+            viewerLauncher.launch(Intent(this, ImageViewerActivity::class.java))
             return
         }
         try {
@@ -1280,22 +1385,40 @@ class MediaBrowserActivity : AppCompatActivity() {
     private fun deleteRows(items: List<MediaRow>) {
         lifecycleScope.launch {
             var count = 0
+            val pendingApproveUris = ArrayList<Uri>()
             withContext(Dispatchers.IO) {
                 for (row in items) {
                     try {
                         val ok = if (row.id >= 0) {
-                            contentResolver.delete(uriFor(row), null, null) > 0
+                            val u = uriFor(row)
+                            val deleted = contentResolver.delete(u, null, null) > 0
+                            if (!deleted) pendingApproveUris.add(u)
+                            deleted
                         } else {
                             row.path?.let { File(it).delete() } ?: false
                         }
                         if (ok) count++
+                    } catch (_: android.app.RecoverableSecurityException) {
+                        if (row.id >= 0) pendingApproveUris.add(uriFor(row))
                     } catch (_: Throwable) {
                     }
                 }
             }
-            Util.toast(this@MediaBrowserActivity, "${count}件削除しました")
-            MediaCache.invalidateMode(mode)
-            reload()
+            if (count > 0) {
+                Util.toast(this@MediaBrowserActivity, "${count}件削除しました")
+                MediaCache.invalidateAll()
+                reload()
+            }
+            if (pendingApproveUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    val pi = MediaStore.createDeleteRequest(contentResolver, pendingApproveUris)
+                    deleteReqLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(pi.intentSender).build())
+                } catch (_: Throwable) {
+                    if (count == 0) Util.toast(this@MediaBrowserActivity, "削除権限がありません")
+                }
+            } else if (count == 0) {
+                Util.toast(this@MediaBrowserActivity, "0件削除しました")
+            }
         }
     }
 

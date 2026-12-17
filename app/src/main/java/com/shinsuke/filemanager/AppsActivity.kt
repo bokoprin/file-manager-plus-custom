@@ -52,6 +52,8 @@ class AppsActivity : AppCompatActivity() {
     private val selected = LinkedHashSet<String>()
     private var actionMode: ActionMode? = null
     private var query = ""
+    private var usageAllowed = false
+    private var loadJob: kotlinx.coroutines.Job? = null
     private lateinit var adapter: AppAdapter
     private val dateTimeFmt = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault())
     private val dateOnlyFmt = SimpleDateFormat("yyyy/MM/dd", Locale.getDefault())
@@ -123,12 +125,15 @@ class AppsActivity : AppCompatActivity() {
     }
 
     private fun loadApps() {
+        loadJob?.cancel()
         actionMode?.finish()
-        lifecycleScope.launch {
+        loadJob = lifecycleScope.launch {
+            val allowed = hasUsageAccess()
+            usageAllowed = allowed
             val list = withContext(Dispatchers.IO) {
                 val pm = packageManager
                 val usageMap = HashMap<String, Long>()
-                if (hasUsageAccess()) {
+                if (allowed) {
                     try {
                         val usm = getSystemService(UsageStatsManager::class.java)
                         val now = System.currentTimeMillis()
@@ -168,22 +173,31 @@ class AppsActivity : AppCompatActivity() {
             applyFilter()
             supportActionBar?.subtitle = "${allRows.size}件"
 
-            withContext(Dispatchers.IO) {
+            val snapshot = allRows.map { it.pkg to it.src.length() }
+            val sizes = withContext(Dispatchers.IO) {
+                val out = HashMap<String, Long>(snapshot.size)
                 val ss = getSystemService(StorageStatsManager::class.java)
-                val uuid = getSystemService(StorageManager::class.java).getUuidForPath(Util.extRoot)
-                allRows.forEachIndexed { i, r ->
-                    r.size = try {
-                        val s = ss?.queryStatsForPackage(uuid, r.pkg, Process.myUserHandle())
-                        if (s != null) s.appBytes + s.dataBytes + s.cacheBytes else r.src.length()
-                    } catch (_: Throwable) {
-                        r.src.length()
-                    }
-                    if (i % 15 == 0) {
-                        runOnUiThread {
-                            if (Prefs.appsSortKey == 1) applyFilter() else adapter.notifyDataSetChanged()
-                        }
-                    }
+                val sm = getSystemService(StorageManager::class.java)
+                val uuid = try {
+                    sm?.getUuidForPath(Util.extRoot)
+                } catch (_: Throwable) {
+                    null
                 }
+                for ((pkg, fallbackLen) in snapshot) {
+                    val sz = try {
+                        if (ss != null && uuid != null) {
+                            val s = ss.queryStatsForPackage(uuid, pkg, Process.myUserHandle())
+                            s.appBytes + s.dataBytes
+                        } else fallbackLen
+                    } catch (_: Throwable) {
+                        fallbackLen
+                    }
+                    out[pkg] = sz
+                }
+                out
+            }
+            for (r in allRows) {
+                sizes[r.pkg]?.let { r.size = it }
             }
             if (Prefs.appsSortKey == 1) applyFilter() else adapter.notifyDataSetChanged()
         }
@@ -437,7 +451,7 @@ class AppsActivity : AppCompatActivity() {
                 if (r.lastUsed > 0L) {
                     append(" ・ ").append(dateTimeFmt.format(Date(r.lastUsed)))
                 } else if (Prefs.appsSortKey == 2) {
-                    append(" ・ 未使用")
+                    append(if (!usageAllowed) " ・ 権限未許可" else " ・ 履歴なし")
                 }
             }
             h.check.visibility = if (isSel) View.VISIBLE else View.GONE

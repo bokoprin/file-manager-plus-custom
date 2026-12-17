@@ -109,11 +109,11 @@
             android:layout_height="match_parent"
             android:visibility="gone" />
 
-        <com.shinsuke.filemanager.GlMediaGridView
-            android:id="@+id/glGrid"
+        <ViewStub
+            android:id="@+id/glGridStub"
+            android:layout="@layout/view_gl_grid"
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:visibility="gone" />
+            android:layout_height="match_parent" />
 
         <com.shinsuke.filemanager.FastScrollerView
             android:id="@+id/fastScroller"

@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.MotionEvent
@@ -44,6 +46,8 @@ class FastScrollerView @JvmOverloads constructor(
     var onDragIdle: (() -> Unit)? = null
 
     private var target: FastScrollTarget? = null
+    private var attachedRv: RecyclerView? = null
+    private var attachedRvListener: RecyclerView.OnScrollListener? = null
     private var labelProvider: ((Int) -> String)? = null
 
     private var thumbFraction = 0f
@@ -57,7 +61,7 @@ class FastScrollerView @JvmOverloads constructor(
     private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xDD212121.toInt()
     }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
         textAlign = Paint.Align.CENTER
@@ -171,13 +175,17 @@ class FastScrollerView @JvmOverloads constructor(
             }
         }
         attach(rvTarget, provider)
-        rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+        attachedRvListener?.let { old -> attachedRv?.removeOnScrollListener(old) }
+        val listener = object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 if (target === rvTarget) {
                     onExternalScrollChanged()
                 }
             }
-        })
+        }
+        attachedRv = rv
+        attachedRvListener = listener
+        rv.addOnScrollListener(listener)
     }
 
     fun attach(fastTarget: FastScrollTarget, provider: (Int) -> String) {
@@ -239,16 +247,21 @@ class FastScrollerView @JvmOverloads constructor(
         // Bubble label while dragging
         if (dragging && currentLabel.isNotEmpty()) {
             val lines = currentLabel.split('\n')
-            var maxW = 0f
-            for (l in lines) {
-                val w = textPaint.measureText(l)
-                if (w > maxW) maxW = w
-            }
             val padX = 14f * density
             val padY = 9f * density
+            val maxBubbleW = (left - bubbleGap - 8f * density).coerceAtLeast(48f * density)
+            val maxTextW = (maxBubbleW - padX * 2f).coerceAtLeast(24f * density)
+            var maxW = 0f
+            val ellipsized = ArrayList<CharSequence>(lines.size)
+            for (l in lines) {
+                val el = TextUtils.ellipsize(l, textPaint, maxTextW, TextUtils.TruncateAt.END)
+                ellipsized.add(el)
+                val w = textPaint.measureText(el, 0, el.length)
+                if (w > maxW) maxW = w
+            }
             val lineH = textPaint.fontSpacing
-            val bw = maxW + padX * 2f
-            val bh = lineH * lines.size + padY * 2f
+            val bw = (maxW + padX * 2f).coerceAtMost(maxBubbleW)
+            val bh = lineH * ellipsized.size + padY * 2f
             val bRight = left - bubbleGap
             val bLeft = (bRight - bw).coerceAtLeast(8f * density)
             val bTop = (cy - bh / 2f).coerceIn(8f * density, (height - bh - 8f * density).coerceAtLeast(8f * density))
@@ -259,8 +272,8 @@ class FastScrollerView @JvmOverloads constructor(
             val fm = textPaint.fontMetrics
             var ty = bTop + padY - fm.ascent
             val textCx = bLeft + bw / 2f
-            for (l in lines) {
-                canvas.drawText(l, textCx, ty, textPaint)
+            for (el in ellipsized) {
+                canvas.drawText(el, 0, el.length, textCx, ty, textPaint)
                 ty += lineH
             }
         }
@@ -268,10 +281,29 @@ class FastScrollerView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val t = target ?: return false
-        if (!t.canFastScroll()) return false
-
         val x = event.x
         val y = event.y
+        if (dragging && (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)) {
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                val pending = pendingScrollPos
+                if (pending >= 0 && scrollFramePosted) {
+                    t.fastScrollToPosition(pending)
+                }
+            }
+            t.stopFastScroll()
+            dragging = false
+            lastTargetRow = -1
+            pendingScrollPos = -1
+            removeCallbacks(scrollApplyRunnable)
+            scrollFramePosted = false
+            removeCallbacks(dragIdleRunnable)
+            onDragStateChanged?.invoke(false)
+            postDelayed(hideRunnable, 1800)
+            invalidate()
+            return true
+        }
+        if (!t.canFastScroll()) return false
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val inEdge = x >= width - edgeTouchW
