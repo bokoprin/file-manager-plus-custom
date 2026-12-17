@@ -468,6 +468,14 @@ pub fn thumb_init(cache_dir: &str) {
     let _ = fs::remove_file(dir.join("thumb_idx.bin"));
     let _ = fs::remove_file(dir.join("thumb_micro_v1.bin"));
     let _ = fs::remove_file(dir.join("thumb_micro_idx_v1.bin"));
+    if dir.join("ultra_idx_v1.bin").exists() || dir.join("micro_idx_v1.bin").exists() {
+        let _ = fs::remove_file(dir.join("ultra_idx_v1.bin"));
+        let _ = fs::remove_file(dir.join("micro_idx_v1.bin"));
+        for seg_id in 0..MAX_SEGS {
+            let _ = fs::remove_file(SegmentedMmapPack::seg_path(&dir, "ultra_seg", seg_id));
+            let _ = fs::remove_file(SegmentedMmapPack::seg_path(&dir, "micro_seg", seg_id));
+        }
+    }
     let pack_path = dir.join("thumb_pack_v2.bin");
     let idx_path = dir.join("thumb_idx_v2.bin");
 
@@ -513,8 +521,8 @@ pub fn thumb_init(cache_dir: &str) {
 
     let up = SegmentedMmapPack::open(
         &dir,
-        "ultra_seg",
-        "ultra_idx_v1.bin",
+        "ultra2_seg",
+        "ultra_idx_v2.bin",
         ULTRA_BYTES,
         ULTRA_SLOTS_PER_SEG,
     )
@@ -523,8 +531,8 @@ pub fn thumb_init(cache_dir: &str) {
 
     let mp = SegmentedMmapPack::open(
         &dir,
-        "micro_seg",
-        "micro_idx_v1.bin",
+        "micro2_seg",
+        "micro_idx_v2.bin",
         MICRO_BYTES,
         MICRO_SLOTS_PER_SEG,
     )
@@ -716,8 +724,8 @@ pub fn fill_direct_buffer_bytes(
 const CACHE_FILES: [&str; 4] = [
     "thumb_pack_v2.bin",
     "thumb_idx_v2.bin",
-    "ultra_idx_v1.bin",
-    "micro_idx_v1.bin",
+    "ultra_idx_v2.bin",
+    "micro_idx_v2.bin",
 ];
 
 pub fn thumb_cache_bytes() -> i64 {
@@ -759,8 +767,8 @@ pub fn thumb_cache_clear() -> bool {
         let _ = fs::remove_file(dir.join(name));
     }
     for seg_id in 0..MAX_SEGS {
-        let _ = fs::remove_file(SegmentedMmapPack::seg_path(&dir, "ultra_seg", seg_id));
-        let _ = fs::remove_file(SegmentedMmapPack::seg_path(&dir, "micro_seg", seg_id));
+        let _ = fs::remove_file(SegmentedMmapPack::seg_path(&dir, "ultra2_seg", seg_id));
+        let _ = fs::remove_file(SegmentedMmapPack::seg_path(&dir, "micro2_seg", seg_id));
     }
     thumb_init(&dir.to_string_lossy());
     true
@@ -963,7 +971,7 @@ pub fn thumb_warm_batch(items_sep: &str, max_dim: u32) -> i32 {
 }
 
 fn dyn_to_rgb565_le(img: &image::DynamicImage, dim: u32) -> Vec<u8> {
-    let resized = img.resize_exact(dim, dim, image::imageops::FilterType::Triangle);
+    let resized = img.resize_to_fill(dim, dim, image::imageops::FilterType::Triangle);
     let rgb = resized.to_rgb8();
     let mut out = Vec::with_capacity((dim * dim * 2) as usize);
     for px in rgb.pixels() {
