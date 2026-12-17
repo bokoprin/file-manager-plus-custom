@@ -5,9 +5,40 @@ mod net;
 mod remote;
 mod thumb;
 
-use jni::objects::{JByteArray, JClass, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
+
+#[cfg(target_os = "android")]
+mod android_bmp {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    pub struct AndroidBitmapInfo {
+        pub width: u32,
+        pub height: u32,
+        pub stride: u32,
+        pub format: i32,
+        pub flags: u32,
+    }
+
+    pub const ANDROID_BITMAP_FORMAT_RGB_565: i32 = 4;
+
+    #[link(name = "jnigraphics")]
+    extern "C" {
+        pub fn AndroidBitmap_getInfo(
+            env: *mut c_void,
+            jbitmap: *mut c_void,
+            info: *mut AndroidBitmapInfo,
+        ) -> i32;
+        pub fn AndroidBitmap_lockPixels(
+            env: *mut c_void,
+            jbitmap: *mut c_void,
+            addr_ptr: *mut *mut c_void,
+        ) -> i32;
+        pub fn AndroidBitmap_unlockPixels(env: *mut c_void, jbitmap: *mut c_void) -> i32;
+    }
+}
 
 fn to_str<'a>(env: &mut JNIEnv<'a>, s: JString<'a>) -> String {
     env.get_string(&s).map(|j| j.into()).unwrap_or_default()
@@ -286,6 +317,157 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbCacheClear<'a>(
     _env: JNIEnv<'a>, _: JClass<'a>,
 ) -> jboolean {
     thumb::thumb_cache_clear() as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_ultraPutHash<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, hash: jlong, data: JByteArray<'a>,
+) {
+    if let Ok(bytes) = env.convert_byte_array(&data) {
+        thumb::ultra_put_hash(hash as u64, &bytes);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_microPutHash<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, hash: jlong, data: JByteArray<'a>,
+) {
+    if let Ok(bytes) = env.convert_byte_array(&data) {
+        thumb::micro_put_hash(hash as u64, &bytes);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbFlush<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>,
+) {
+    thumb::thumb_flush();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_fillAtlasFromMmap<'a>(
+    env: JNIEnv<'a>,
+    _: JClass<'a>,
+    hashes: JLongArray<'a>,
+    dst_slots: JIntArray<'a>,
+    atlas_bitmap: JObject<'a>,
+    tile_dim: jint,
+    out_hit_mask: JByteArray<'a>,
+) -> jint {
+    #[cfg(target_os = "android")]
+    {
+        let n_h = env.get_array_length(&hashes).unwrap_or(0).max(0) as usize;
+        let n_s = env.get_array_length(&dst_slots).unwrap_or(0).max(0) as usize;
+        let n_m = env.get_array_length(&out_hit_mask).unwrap_or(0).max(0) as usize;
+        let n = n_h.min(n_s).min(n_m);
+        if n == 0 || (tile_dim != 32 && tile_dim != 64) {
+            return 0;
+        }
+        let mut h_buf = vec![0i64; n];
+        let mut s_buf = vec![0i32; n];
+        if env.get_long_array_region(&hashes, 0, &mut h_buf).is_err()
+            || env.get_int_array_region(&dst_slots, 0, &mut s_buf).is_err()
+        {
+            return 0;
+        }
+        let u_hashes: Vec<u64> = h_buf.iter().map(|&v| v as u64).collect();
+        let mut m_buf = vec![0u8; n];
+
+        let mut info = android_bmp::AndroidBitmapInfo {
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: 0,
+            flags: 0,
+        };
+        let raw_env = env.get_raw() as *mut std::ffi::c_void;
+        let raw_bmp = atlas_bitmap.as_raw() as *mut std::ffi::c_void;
+        let rc = unsafe { android_bmp::AndroidBitmap_getInfo(raw_env, raw_bmp, &mut info) };
+        if rc != 0
+            || info.format != android_bmp::ANDROID_BITMAP_FORMAT_RGB_565
+            || info.width < tile_dim as u32
+            || info.height < tile_dim as u32
+        {
+            return 0;
+        }
+        let mut pixels_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { android_bmp::AndroidBitmap_lockPixels(raw_env, raw_bmp, &mut pixels_ptr) } != 0
+            || pixels_ptr.is_null()
+        {
+            return 0;
+        }
+        let total_bytes = (info.stride as usize) * (info.height as usize);
+        let dst_pixels =
+            unsafe { std::slice::from_raw_parts_mut(pixels_ptr as *mut u8, total_bytes) };
+        let atlas_cols = (info.width as usize) / (tile_dim as usize);
+        let hits = thumb::fill_atlas_bytes(
+            tile_dim as usize,
+            &u_hashes,
+            &s_buf,
+            dst_pixels,
+            info.stride as usize,
+            atlas_cols,
+            &mut m_buf,
+        );
+        unsafe {
+            android_bmp::AndroidBitmap_unlockPixels(raw_env, raw_bmp);
+        }
+        let m_i8: Vec<i8> = m_buf.iter().map(|&b| b as i8).collect();
+        let _ = env.set_byte_array_region(&out_hit_mask, 0, &m_i8);
+        hits
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (env, hashes, dst_slots, atlas_bitmap, tile_dim, out_hit_mask);
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_microGetIntoBitmap<'a>(
+    env: JNIEnv<'a>,
+    _: JClass<'a>,
+    hash: jlong,
+    dst_bitmap: JObject<'a>,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        let mut info = android_bmp::AndroidBitmapInfo {
+            width: 0,
+            height: 0,
+            stride: 0,
+            format: 0,
+            flags: 0,
+        };
+        let raw_env = env.get_raw() as *mut std::ffi::c_void;
+        let raw_bmp = dst_bitmap.as_raw() as *mut std::ffi::c_void;
+        if unsafe { android_bmp::AndroidBitmap_getInfo(raw_env, raw_bmp, &mut info) } != 0
+            || info.format != android_bmp::ANDROID_BITMAP_FORMAT_RGB_565
+            || info.width != 64
+            || info.height != 64
+        {
+            return 0;
+        }
+        let mut pixels_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { android_bmp::AndroidBitmap_lockPixels(raw_env, raw_bmp, &mut pixels_ptr) } != 0
+            || pixels_ptr.is_null()
+        {
+            return 0;
+        }
+        let total_bytes = (info.stride as usize) * (info.height as usize);
+        let dst_pixels =
+            unsafe { std::slice::from_raw_parts_mut(pixels_ptr as *mut u8, total_bytes) };
+        let ok = thumb::micro_get_into_slice(hash as u64, dst_pixels, info.stride as usize);
+        unsafe {
+            android_bmp::AndroidBitmap_unlockPixels(raw_env, raw_bmp);
+        }
+        ok as jboolean
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (env, hash, dst_bitmap);
+        0
+    }
 }
 
 // ---- remote ----

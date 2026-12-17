@@ -12,10 +12,11 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 suppaftp = { version = "6", default-features = false }
 ureq = { version = "2", default-features = false }
 mdns-sd = "0.13"
+libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 strip = true
 panic = "abort"
