@@ -287,18 +287,25 @@ object ThumbEngine {
         return null
     }
 
+    private val cropRectLocal = ThreadLocal.withInitial { Rect() }
+
     private fun saveUltraAndMicro(hash: Long, src: Bitmap) {
         if (src.isRecycled || src.width <= 0 || src.height <= 0) return
         try {
+            val side = minOf(src.width, src.height)
+            val sx = (src.width - side) / 2
+            val sy = (src.height - side) / 2
+            val crop = cropRectLocal.get()!!.apply { set(sx, sy, sx + side, sy + side) }
+
             val uBmp = ultraScratchBmp.get() ?: return
             val uBuf = ultraScratchBuf.get() ?: return
-            Canvas(uBmp).drawBitmap(src, null, ultraRect, thumbPaint)
+            Canvas(uBmp).drawBitmap(src, crop, ultraRect, thumbPaint)
             uBmp.copyPixelsToBuffer(ByteBuffer.wrap(uBuf))
             FmCore.ultraPutHash(hash, uBuf)
 
             val mBmp = microScratchBmp.get() ?: return
             val mBuf = microScratchBuf.get() ?: return
-            Canvas(mBmp).drawBitmap(src, null, microRect, thumbPaint)
+            Canvas(mBmp).drawBitmap(src, crop, microRect, thumbPaint)
             mBmp.copyPixelsToBuffer(ByteBuffer.wrap(mBuf))
             FmCore.microPutHash(hash, mBuf)
         } catch (_: Throwable) {

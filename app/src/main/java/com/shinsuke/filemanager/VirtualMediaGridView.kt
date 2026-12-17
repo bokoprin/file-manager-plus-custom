@@ -160,7 +160,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private val padH = 2f * density
     private val cellGap = 1f * density
-    private val labelH = 22f * density
+    private val labelH = 24f * density
 
     private var entries: List<GridEntry> = emptyList()
     private var mode: Int = MediaBrowserActivity.M_IMAGES
@@ -231,7 +231,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
     }
     private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = ContextCompat.getColor(context, R.color.text_main)
-        textSize = 11f * density
+        textSize = 12f * density
         textAlign = Paint.Align.CENTER
     }
     private val needTier0Buf = ArrayList<Long>(512)
@@ -645,7 +645,10 @@ class VirtualMediaGridView @JvmOverloads constructor(
                         val h = ThumbEngine.thumbHash(mode, row)
                         val l1Bmp = if (span < 5) ThumbEngine.getCached(ThumbEngine.thumbKey(mode, row)) else null
                         if (l1Bmp != null && !l1Bmp.isRecycled) {
-                            srcRect.set(0, 0, l1Bmp.width, l1Bmp.height)
+                            val side = minOf(l1Bmp.width, l1Bmp.height)
+                            val sx = (l1Bmp.width - side) / 2
+                            val sy = (l1Bmp.height - side) / 2
+                            srcRect.set(sx, sy, sx + side, sy + side)
                             canvas.drawBitmap(l1Bmp, srcRect, dstRect, tilePaint)
                         } else {
                             val bmp = tier1.lookup(h, srcRect) ?: tier0.lookup(h, srcRect)
