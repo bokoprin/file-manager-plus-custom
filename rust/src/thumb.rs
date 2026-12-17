@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::enc::{unesc, S1, S2};
 
+const MICRO_BYTES: usize = 64 * 64 * 2; // 8,192 bytes (64x64 RGB_565)
+
 struct ThumbPack {
     index: RwLock<HashMap<u64, (u64, u32)>>,
     pack_reader: File,
@@ -21,15 +23,59 @@ struct PackWriters {
     pack_size: u64,
 }
 
+struct MicroPack {
+    index: RwLock<HashMap<u64, u64>>,
+    pack_reader: File,
+    #[cfg(not(unix))]
+    reader_lock: Mutex<()>,
+    writers: Mutex<PackWriters>,
+}
+
+static CACHE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static PACK: OnceLock<Mutex<Option<Arc<ThumbPack>>>> = OnceLock::new();
+static MICRO_PACK: OnceLock<Mutex<Option<Arc<MicroPack>>>> = OnceLock::new();
 static WARM_CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn cache_dir_slot() -> &'static Mutex<Option<PathBuf>> {
+    CACHE_DIR.get_or_init(|| Mutex::new(None))
+}
 
 fn pack_slot() -> &'static Mutex<Option<Arc<ThumbPack>>> {
     PACK.get_or_init(|| Mutex::new(None))
 }
 
+fn micro_slot() -> &'static Mutex<Option<Arc<MicroPack>>> {
+    MICRO_PACK.get_or_init(|| Mutex::new(None))
+}
+
 fn current_pack() -> Option<Arc<ThumbPack>> {
     pack_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn current_micro() -> Option<Arc<MicroPack>> {
+    micro_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn read_exact_at_file(
+    file: &File,
+    #[cfg(not(unix))] lock: &Mutex<()>,
+    buf: &mut [u8],
+    off: u64,
+) -> Option<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, off).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let _lk = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = file;
+        r.seek(SeekFrom::Start(off)).ok()?;
+        r.read_exact(buf).ok()?;
+    }
+    Some(())
 }
 
 pub fn fnv1a64(s: &str) -> u64 {
@@ -44,6 +90,7 @@ pub fn fnv1a64(s: &str) -> u64 {
 pub fn thumb_init(cache_dir: &str) {
     let dir = PathBuf::from(cache_dir);
     let _ = fs::create_dir_all(&dir);
+    *cache_dir_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
     let _ = fs::remove_file(dir.join("thumb_pack.bin"));
     let _ = fs::remove_file(dir.join("thumb_idx.bin"));
     let pack_path = dir.join("thumb_pack_v2.bin");
@@ -88,6 +135,45 @@ pub fn thumb_init(cache_dir: &str) {
         }),
     };
     *pack_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(tp));
+
+    let micro_path = dir.join("thumb_micro_v1.bin");
+    let micro_idx_path = dir.join("thumb_micro_idx_v1.bin");
+    let (Ok(micro_writer), Ok(micro_reader)) = (
+        OpenOptions::new().create(true).append(true).open(&micro_path),
+        File::open(&micro_path),
+    ) else {
+        return;
+    };
+    let micro_size = micro_writer.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut micro_map = HashMap::new();
+    if let Ok(idx_bytes) = fs::read(&micro_idx_path) {
+        for chunk in idx_bytes.chunks_exact(16) {
+            let h = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let off = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            if off + MICRO_BYTES as u64 <= micro_size {
+                micro_map.insert(h, off);
+            }
+        }
+    }
+    let Ok(micro_idx_writer) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&micro_idx_path)
+    else {
+        return;
+    };
+    let mp = MicroPack {
+        index: RwLock::new(micro_map),
+        pack_reader: micro_reader,
+        #[cfg(not(unix))]
+        reader_lock: Mutex::new(()),
+        writers: Mutex::new(PackWriters {
+            pack_writer: micro_writer,
+            idx_writer: micro_idx_writer,
+            pack_size: micro_size,
+        }),
+    };
+    *micro_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(mp));
 }
 
 pub fn thumb_has(key: &str) -> bool {
@@ -111,20 +197,112 @@ pub fn thumb_get(key: &str) -> Option<Vec<u8>> {
         *map.get(&h)?
     };
     let mut buf = vec![0u8; len as usize];
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        tp.pack_reader.read_exact_at(&mut buf, off).ok()?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::{Seek, SeekFrom};
-        let _lk = tp.reader_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut r = &tp.pack_reader;
-        r.seek(SeekFrom::Start(off)).ok()?;
-        r.read_exact(&mut buf).ok()?;
-    }
+    read_exact_at_file(
+        &tp.pack_reader,
+        #[cfg(not(unix))]
+        &tp.reader_lock,
+        &mut buf,
+        off,
+    )?;
     Some(buf)
+}
+
+pub fn micro_get(key: &str) -> Option<Vec<u8>> {
+    let h = fnv1a64(key);
+    let mp = current_micro()?;
+    let off = {
+        let map = mp.index.read().unwrap_or_else(|e| e.into_inner());
+        *map.get(&h)?
+    };
+    let mut buf = vec![0u8; MICRO_BYTES];
+    read_exact_at_file(
+        &mp.pack_reader,
+        #[cfg(not(unix))]
+        &mp.reader_lock,
+        &mut buf,
+        off,
+    )?;
+    Some(buf)
+}
+
+pub fn micro_put(key: &str, data: &[u8]) {
+    if data.len() != MICRO_BYTES {
+        return;
+    }
+    let h = fnv1a64(key);
+    let Some(mp) = current_micro() else {
+        return;
+    };
+    {
+        let map = mp.index.read().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&h) {
+            return;
+        }
+    }
+    let mut w = mp.writers.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let map = mp.index.read().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&h) {
+            return;
+        }
+    }
+    let off = w.pack_size;
+    if w.pack_writer.write_all(data).is_err() {
+        return;
+    }
+    let mut rec = [0u8; 16];
+    rec[0..8].copy_from_slice(&h.to_le_bytes());
+    rec[8..16].copy_from_slice(&off.to_le_bytes());
+    if w.idx_writer.write_all(&rec).is_err() {
+        return;
+    }
+    w.pack_size = off + MICRO_BYTES as u64;
+    mp.index
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(h, off);
+}
+
+const CACHE_FILES: [&str; 4] = [
+    "thumb_pack_v2.bin",
+    "thumb_idx_v2.bin",
+    "thumb_micro_v1.bin",
+    "thumb_micro_idx_v1.bin",
+];
+
+pub fn thumb_cache_bytes() -> i64 {
+    let dir = cache_dir_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(dir) = dir else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for name in CACHE_FILES {
+        if let Ok(meta) = fs::metadata(dir.join(name)) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total as i64
+}
+
+pub fn thumb_cache_clear() -> bool {
+    let dir = cache_dir_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(dir) = dir else {
+        return false;
+    };
+    // Drop open file handles before removing files on disk.
+    *pack_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *micro_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    for name in CACHE_FILES {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    thumb_init(&dir.to_string_lossy());
+    true
 }
 
 pub fn thumb_put(key: &str, data: &[u8]) {
@@ -328,6 +506,8 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -340,6 +520,7 @@ mod tests {
 
     #[test]
     fn thumb_pack_put_get_and_reload() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_dir("pack");
         thumb_init(&root.to_string_lossy());
         thumb_put("k1", b"\xFF\xD8hello\xFF\xD9");
@@ -357,6 +538,7 @@ mod tests {
 
     #[test]
     fn thumb_warm_batch_builds_pack() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_dir("warm");
         thumb_init(&root.to_string_lossy());
         let p = root.join("sample.png");
@@ -368,6 +550,29 @@ mod tests {
         assert_eq!(added, 1);
         let got = thumb_get("warm_k1").unwrap();
         assert!(got.starts_with(&[0xFF, 0xD8]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn micro_pack_and_clear_test() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_dir("micro");
+        thumb_init(&root.to_string_lossy());
+        let raw = vec![0xABu8; MICRO_BYTES];
+        micro_put("mk1", &raw);
+        micro_put("bad", &[1, 2, 3]);
+        assert_eq!(micro_get("mk1").unwrap(), raw);
+        assert!(micro_get("bad").is_none());
+        assert!(thumb_cache_bytes() >= MICRO_BYTES as i64 + 16);
+
+        // Reload from disk preserves micro pack
+        thumb_init(&root.to_string_lossy());
+        assert_eq!(micro_get("mk1").unwrap(), raw);
+
+        // Clear removes all cached data and resets size to 0
+        assert!(thumb_cache_clear());
+        assert!(micro_get("mk1").is_none());
+        assert_eq!(thumb_cache_bytes(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -33,6 +33,10 @@ object FmCore {
     external fun extractExifThumb(path: String): ByteArray?
     external fun thumbWarmBatch(items: String, maxDim: Int): Int
     external fun thumbWarmCancel()
+    external fun microGet(key: String): ByteArray?
+    external fun microPut(key: String, data: ByteArray)
+    external fun thumbCacheBytes(): Long
+    external fun thumbCacheClear(): Boolean
     external fun remoteList(conn: String, path: String): String
     external fun remoteDownload(conn: String, rpath: String, local: String): Boolean
     external fun remoteUpload(conn: String, local: String, rpath: String): Boolean

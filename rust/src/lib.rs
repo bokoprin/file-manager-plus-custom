@@ -6,7 +6,7 @@ mod remote;
 mod thumb;
 
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 
 fn to_str<'a>(env: &mut JNIEnv<'a>, s: JString<'a>) -> String {
@@ -248,6 +248,44 @@ pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbWarmCancel<'a>(
     _env: JNIEnv<'a>, _: JClass<'a>,
 ) {
     thumb::thumb_warm_cancel();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_microGet<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, key: JString<'a>,
+) -> jbyteArray {
+    let k = to_str(&mut env, key);
+    match thumb::micro_get(&k) {
+        Some(buf) => env
+            .byte_array_from_slice(&buf)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_microPut<'a>(
+    mut env: JNIEnv<'a>, _: JClass<'a>, key: JString<'a>, data: JByteArray<'a>,
+) {
+    let k = to_str(&mut env, key);
+    if let Ok(bytes) = env.convert_byte_array(&data) {
+        thumb::micro_put(&k, &bytes);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbCacheBytes<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>,
+) -> jlong {
+    thumb::thumb_cache_bytes() as jlong
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_filemanager_FmCore_thumbCacheClear<'a>(
+    _env: JNIEnv<'a>, _: JClass<'a>,
+) -> jboolean {
+    thumb::thumb_cache_clear() as jboolean
 }
 
 // ---- remote ----
