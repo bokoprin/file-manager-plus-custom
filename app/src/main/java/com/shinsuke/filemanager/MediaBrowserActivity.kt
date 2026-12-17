@@ -388,6 +388,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 true
             }
             R.id.media_refresh -> {
+                MediaCache.invalidateMode(mode)
                 reload()
                 true
             }
@@ -534,9 +535,6 @@ class MediaBrowserActivity : AppCompatActivity() {
             val span = gridSpanForFiles()
             recycler.layoutManager = if (span > 1) GridLayoutManager(this, span) else LinearLayoutManager(this)
             recycler.adapter = mediaAdapter
-            allRows.clear()
-            filteredRows.clear()
-            mediaAdapter.submit(emptyList())
             fetchAllMedia()
         }
     }
@@ -628,24 +626,57 @@ class MediaBrowserActivity : AppCompatActivity() {
 
     private fun fetchFolders() {
         loadJob?.cancel()
-        loadingView.visibility = View.VISIBLE
+        val key = MediaCache.bucketsKey(mode, Prefs.showHidden)
+        val cached = MediaCache.buckets[key]
+        if (cached != null) {
+            loadingView.visibility = View.GONE
+            allBuckets.clear()
+            allBuckets.addAll(cached)
+            applyFilter()
+            updateHeader()
+        } else {
+            loadingView.visibility = View.VISIBLE
+        }
         loadJob = lifecycleScope.launch {
             val res = withContext(Dispatchers.IO) {
                 Media.queryBuckets(this@MediaBrowserActivity, baseUri(), mode, Prefs.showHidden)
             }
+            MediaCache.buckets[key] = res
             loadingView.visibility = View.GONE
-            allBuckets.clear()
-            allBuckets.addAll(res)
-            applyFilter()
-            updateHeader()
+            if (cached == null || res != allBuckets) {
+                allBuckets.clear()
+                allBuckets.addAll(res)
+                applyFilter()
+                updateHeader()
+            }
         }
     }
 
     private fun fetchAllMedia() {
         loadJob?.cancel()
-        if (allRows.isEmpty()) loadingView.visibility = View.VISIBLE
+        val b = currentBucket
+        val key = MediaCache.rowsKey(
+            mode,
+            b?.bucketId,
+            b?.isFallbackDir == true,
+            Prefs.showHidden,
+            Prefs.mediaSortKey,
+            Prefs.mediaSortAsc
+        )
+        val cached = MediaCache.rows[key]
+        if (cached != null) {
+            loadingView.visibility = View.GONE
+            allRows.clear()
+            allRows.addAll(cached)
+            applyFilter()
+            recycler.post { prefetchVisibleRange() }
+        } else {
+            allRows.clear()
+            filteredRows.clear()
+            mediaAdapter.submit(emptyList())
+            loadingView.visibility = View.VISIBLE
+        }
         loadJob = lifecycleScope.launch {
-            val b = currentBucket
             val batch = withContext(Dispatchers.IO) {
                 if (b != null && b.isFallbackDir) {
                     Media.queryFallbackFiles(b.bucketId, mode, Prefs.showHidden)
@@ -659,12 +690,16 @@ class MediaBrowserActivity : AppCompatActivity() {
                     } else ms
                 }
             }
+            MediaCache.rows[key] = batch
             loadingView.visibility = View.GONE
-            if (batch.isNotEmpty()) {
-                allRows.addAll(batch)
+            if (cached == null || batch != allRows) {
+                allRows.clear()
+                if (batch.isNotEmpty()) {
+                    allRows.addAll(batch)
+                }
+                applyFilter()
+                recycler.post { prefetchVisibleRange() }
             }
-            applyFilter()
-            recycler.post { prefetchVisibleRange() }
             if (mode == M_IMAGES && allRows.isNotEmpty()) {
                 val warmItems = allRows.mapNotNull { r ->
                     val p = r.path
@@ -892,6 +927,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                         Util.toast(this, "同名のファイルが存在します")
                     } else if (FmCore.rename(file.absolutePath, target.absolutePath)) {
                         MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath, target.absolutePath), null, null)
+                        MediaCache.invalidateMode(mode)
                         actionMode?.finish()
                         reload()
                     } else {
@@ -970,6 +1006,7 @@ class MediaBrowserActivity : AppCompatActivity() {
             }
             MediaScannerConnection.scanFile(this@MediaBrowserActivity, scanPaths.toTypedArray(), null, null)
             DirCache.clear()
+            MediaCache.invalidateMode(mode)
             FileClipboard.clear()
             dlg.dismiss()
             updatePasteBar()
@@ -1068,6 +1105,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                 }
             }
             Util.toast(this@MediaBrowserActivity, "${count}件削除しました")
+            MediaCache.invalidateMode(mode)
             reload()
         }
     }

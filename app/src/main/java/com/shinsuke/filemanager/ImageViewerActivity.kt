@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.LruCache
@@ -576,6 +578,30 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun decodeItem(ctx: Context, item: ViewerItem): Bitmap? {
         val path = item.path
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                val src = if (path != null && File(path).canRead()) {
+                    ImageDecoder.createSource(File(path))
+                } else {
+                    uriFor(item)?.let { ImageDecoder.createSource(ctx.contentResolver, it) }
+                }
+                if (src != null) {
+                    return ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        if (w > maxDim || h > maxDim) {
+                            val scale = minOf(maxDim.toFloat() / w, maxDim.toFloat() / h)
+                            decoder.setTargetSize(
+                                (w * scale).toInt().coerceAtLeast(1),
+                                (h * scale).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
         if (path != null && File(path).canRead()) {
             val raw = FmCore.decodeImage(path, maxDim)
             if (raw != null && raw.size > 8) {

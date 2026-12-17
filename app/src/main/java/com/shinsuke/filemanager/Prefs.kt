@@ -59,6 +59,14 @@ object Prefs {
         get() = sp.getBoolean("show_date_headers", false)
         set(v) { sp.edit().putBoolean("show_date_headers", v).apply() }
 
+    var appsSortKey: Int
+        get() = sp.getInt("apps_sort_key", 0)
+        set(v) { sp.edit().putInt("apps_sort_key", v).apply() }
+
+    var appsSortAsc: Boolean
+        get() = sp.getBoolean("apps_sort_asc", true)
+        set(v) { sp.edit().putBoolean("apps_sort_asc", v).apply() }
+
     fun favorites(ctx: Context): MutableSet<String> =
         HashSet(ctx.getSharedPreferences(F, Context.MODE_PRIVATE).getStringSet("favs", emptySet()) ?: emptySet())
 

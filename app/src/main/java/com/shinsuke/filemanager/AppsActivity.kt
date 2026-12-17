@@ -1,13 +1,17 @@
 package com.shinsuke.filemanager
 
+import android.app.AppOpsManager
 import android.app.usage.StorageStatsManager
+import android.app.usage.UsageStatsManager
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.storage.StorageManager
+import android.provider.Settings
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
@@ -28,6 +32,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class AppsActivity : AppCompatActivity() {
 
@@ -36,7 +43,8 @@ class AppsActivity : AppCompatActivity() {
         val pkg: String,
         val icon: Drawable,
         val src: File,
-        var size: Long
+        var size: Long,
+        var lastUsed: Long = 0L
     )
 
     private val allRows = ArrayList<AppRow>()
@@ -45,6 +53,8 @@ class AppsActivity : AppCompatActivity() {
     private var actionMode: ActionMode? = null
     private var query = ""
     private lateinit var adapter: AppAdapter
+    private val dateTimeFmt = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault())
+    private val dateOnlyFmt = SimpleDateFormat("yyyy/MM/dd", Locale.getDefault())
 
     private val uninstallQueue = ArrayDeque<String>()
     private val uninstallLauncher = registerForActivityResult(
@@ -55,6 +65,12 @@ class AppsActivity : AppCompatActivity() {
         } else {
             loadApps()
         }
+    }
+
+    private val usagePermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        loadApps()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,10 +86,40 @@ class AppsActivity : AppCompatActivity() {
         rec.adapter = adapter
         findViewById<FastScrollerView>(R.id.fastScroller).attach(rec) { pos ->
             val r = filteredRows.getOrNull(pos) ?: return@attach ""
-            val head = r.label.take(1).uppercase()
+            val head = when (Prefs.appsSortKey) {
+                1 -> Util.formatSize(r.size)
+                2 -> if (r.lastUsed > 0L) dateOnlyFmt.format(Date(r.lastUsed)) else "未使用"
+                else -> r.label.take(1).uppercase()
+            }
             "$head\n${pos + 1} / ${filteredRows.size}"
         }
         loadApps()
+    }
+
+    private fun hasUsageAccess(): Boolean {
+        val appOps = getSystemService(AppOpsManager::class.java) ?: return false
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun promptUsageAccess() {
+        AlertDialog.Builder(this)
+            .setTitle("使用状況へのアクセスが必要")
+            .setMessage("「最後に開いた順」や正確なアプリサイズを取得するには、「使用状況へのアクセス」を許可してください。")
+            .setPositiveButton("設定を開く") { _, _ ->
+                try {
+                    usagePermLauncher.launch(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                } catch (_: Throwable) {
+                    Util.toast(this, "設定画面を開けません")
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun loadApps() {
@@ -81,21 +127,41 @@ class AppsActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val list = withContext(Dispatchers.IO) {
                 val pm = packageManager
+                val usageMap = HashMap<String, Long>()
+                if (hasUsageAccess()) {
+                    try {
+                        val usm = getSystemService(UsageStatsManager::class.java)
+                        val now = System.currentTimeMillis()
+                        val stats = usm?.queryUsageStats(
+                            UsageStatsManager.INTERVAL_BEST,
+                            now - 365L * 86_400_000L,
+                            now
+                        )
+                        stats?.forEach { st ->
+                            if (st.lastTimeUsed > 0L) {
+                                val prev = usageMap[st.packageName] ?: 0L
+                                if (st.lastTimeUsed > prev) usageMap[st.packageName] = st.lastTimeUsed
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
                 pm.getInstalledApplications(0)
                     .filter { ai ->
                         (ai.flags and ApplicationInfo.FLAG_SYSTEM) == 0 &&
                             ai.packageName != packageName
                     }
                     .map { ai ->
+                        val src = File(ai.sourceDir)
                         AppRow(
                             pm.getApplicationLabel(ai).toString(),
                             ai.packageName,
                             ai.loadIcon(pm),
-                            File(ai.sourceDir),
-                            -1L
+                            src,
+                            src.length(),
+                            usageMap[ai.packageName] ?: 0L
                         )
                     }
-                    .sortedBy { it.label.lowercase() }
             }
             allRows.clear()
             allRows.addAll(list)
@@ -108,14 +174,18 @@ class AppsActivity : AppCompatActivity() {
                 allRows.forEachIndexed { i, r ->
                     r.size = try {
                         val s = ss?.queryStatsForPackage(uuid, r.pkg, Process.myUserHandle())
-                        if (s != null) s.appBytes + s.dataBytes else r.src.length()
+                        if (s != null) s.appBytes + s.dataBytes + s.cacheBytes else r.src.length()
                     } catch (_: Throwable) {
                         r.src.length()
                     }
-                    if (i % 15 == 0) runOnUiThread { adapter.notifyDataSetChanged() }
+                    if (i % 15 == 0) {
+                        runOnUiThread {
+                            if (Prefs.appsSortKey == 1) applyFilter() else adapter.notifyDataSetChanged()
+                        }
+                    }
                 }
             }
-            adapter.notifyDataSetChanged()
+            if (Prefs.appsSortKey == 1) applyFilter() else adapter.notifyDataSetChanged()
         }
     }
 
@@ -125,6 +195,25 @@ class AppsActivity : AppCompatActivity() {
         else filteredRows.addAll(allRows.filter {
             it.label.contains(query, true) || it.pkg.contains(query, true)
         })
+        val asc = Prefs.appsSortAsc
+        val cmp: Comparator<AppRow> = when (Prefs.appsSortKey) {
+            1 -> if (asc) {
+                compareBy<AppRow> { it.size }.thenBy { it.label.lowercase() }
+            } else {
+                compareByDescending<AppRow> { it.size }.thenBy { it.label.lowercase() }
+            }
+            2 -> if (asc) {
+                compareBy<AppRow> { it.lastUsed }.thenBy { it.label.lowercase() }
+            } else {
+                compareByDescending<AppRow> { it.lastUsed }.thenBy { it.label.lowercase() }
+            }
+            else -> if (asc) {
+                compareBy { it.label.lowercase() }
+            } else {
+                compareByDescending { it.label.lowercase() }
+            }
+        }
+        filteredRows.sortWith(cmp)
         adapter.notifyDataSetChanged()
     }
 
@@ -141,7 +230,52 @@ class AppsActivity : AppCompatActivity() {
             }
         })
         searchItem.actionView = sv
+
+        val sortItem = menu.add(0, 2, 1, R.string.sort)
+        sortItem.setIcon(R.drawable.ic_sort)
+        sortItem.setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
         return true
+    }
+
+    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        if (item.itemId == 2) {
+            showSortDialog()
+            return true
+        }
+        return super.onOptionsItemSelected(item)
+    }
+
+    private fun showSortDialog() {
+        val labels = arrayOf(
+            "名前（A→Z）",
+            "名前（Z→A）",
+            "サイズ（大きい順）",
+            "サイズ（小さい順）",
+            "最後に開いた順（新しい順）",
+            "最後に開いた順（古い順）"
+        )
+        val keys = intArrayOf(0, 0, 1, 1, 2, 2)
+        val ascs = booleanArrayOf(true, false, false, true, false, true)
+        var current = 0
+        for (i in keys.indices) {
+            if (keys[i] == Prefs.appsSortKey && ascs[i] == Prefs.appsSortAsc) {
+                current = i
+                break
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.sort)
+            .setSingleChoiceItems(labels, current) { dlg, which ->
+                Prefs.appsSortKey = keys[which]
+                Prefs.appsSortAsc = ascs[which]
+                applyFilter()
+                dlg.dismiss()
+                if (keys[which] == 2 && !hasUsageAccess()) {
+                    promptUsageAccess()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     override fun onSupportNavigateUp(): Boolean {
@@ -300,6 +434,11 @@ class AppsActivity : AppCompatActivity() {
                 if (r.size >= 0) append(Util.formatSize(r.size))
                 else append("---")
                 append(" ・ ").append(r.pkg)
+                if (r.lastUsed > 0L) {
+                    append(" ・ ").append(dateTimeFmt.format(Date(r.lastUsed)))
+                } else if (Prefs.appsSortKey == 2) {
+                    append(" ・ 未使用")
+                }
             }
             h.check.visibility = if (isSel) View.VISIBLE else View.GONE
             h.itemView.setBackgroundColor(

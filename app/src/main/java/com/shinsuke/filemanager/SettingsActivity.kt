@@ -45,6 +45,25 @@ class SettingsActivity : AppCompatActivity() {
         val swConfirm = findViewById<SwitchCompat>(R.id.switchConfirm)
         swConfirm.isChecked = Prefs.confirmDelete
         swConfirm.setOnCheckedChangeListener { _, v -> Prefs.confirmDelete = v }
+
+        val cacheSizeValue = findViewById<TextView>(R.id.cacheSizeValue)
+        fun refreshCacheSize() {
+            cacheSizeValue.text = Util.formatSize(FmCore.thumbCacheBytes())
+        }
+        refreshCacheSize()
+        findViewById<android.view.View>(R.id.rowClearCache).setOnClickListener {
+            val sizeText = Util.formatSize(FmCore.thumbCacheBytes())
+            AlertDialog.Builder(this)
+                .setTitle("サムネイルキャッシュを削除")
+                .setMessage("保存されているサムネイルキャッシュ ($sizeText) をすべて削除しますか？")
+                .setPositiveButton(R.string.ok) { _, _ ->
+                    ThumbEngine.clearAllCaches()
+                    refreshCacheSize()
+                    Util.toast(this, "キャッシュを削除しました")
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
     }
 
     override fun onSupportNavigateUp(): Boolean {

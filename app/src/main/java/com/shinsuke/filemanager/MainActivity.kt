@@ -280,7 +280,9 @@ class MainActivity : AppCompatActivity() {
         private val subs = HashMap<Int, String>()
 
         fun update(pos: Int, text: String) {
+            if (subs[pos] == text && MediaCache.homeSubs[pos] == text) return
             subs[pos] = text
+            MediaCache.homeSubs[pos] = text
             notifyItemChanged(pos)
         }
 
@@ -292,7 +294,7 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(h: MainVH, position: Int) {
             h.icon.setImageResource(tiles[position].icon)
             h.title.text = tiles[position].title
-            h.sub.text = subs[position] ?: "..."
+            h.sub.text = subs[position] ?: MediaCache.homeSubs[position] ?: "..."
             h.itemView.setOnClickListener { onTileClick(position) }
         }
     }
