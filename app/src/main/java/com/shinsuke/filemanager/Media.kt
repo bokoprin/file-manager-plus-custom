@@ -16,7 +16,16 @@ data class MediaRow(
     val mtime: Long,
     val mime: String?,
     val path: String? = null
-)
+) {
+    @Transient
+    var cachedThumbKey: String? = null
+
+    @Transient
+    var cachedThumbHash: Long = 0L
+
+    @Transient
+    var cachedUri: Uri? = null
+}
 
 data class MediaBucket(
     val bucketId: String,
@@ -28,6 +37,11 @@ data class MediaBucket(
     val samplePath: String?,
     val isFallbackDir: Boolean = false
 )
+
+sealed class GridEntry {
+    data class DateTile(val ym: String, val day: String, val dow: String, val mtime: Long) : GridEntry()
+    data class MediaItem(val row: MediaRow) : GridEntry()
+}
 
 object Media {
     private val cols = arrayOf(

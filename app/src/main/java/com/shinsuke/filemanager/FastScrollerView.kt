@@ -1,6 +1,7 @@
 package com.shinsuke.filemanager
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -10,9 +11,20 @@ import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+interface FastScrollTarget {
+    fun canFastScroll(): Boolean
+    fun fastScrollItemCount(): Int
+    fun fastScrollSpanCount(): Int
+    fun fastScrollFraction(): Float
+    fun fastScrollToPosition(pos: Int)
+    fun stopFastScroll()
+}
 
 class FastScrollerView @JvmOverloads constructor(
     context: Context,
@@ -26,26 +38,22 @@ class FastScrollerView @JvmOverloads constructor(
     private val edgeTouchW = 40f * density
     private val trackPad = 12f * density
     private val bubbleGap = 12f * density
+    private val shadowPad = 8f * density
 
     var onDragStateChanged: ((Boolean) -> Unit)? = null
     var onDragIdle: (() -> Unit)? = null
 
-    private var recycler: RecyclerView? = null
+    private var target: FastScrollTarget? = null
     private var labelProvider: ((Int) -> String)? = null
 
     private var thumbFraction = 0f
     private var dragging = false
     private var active = false
     private var currentLabel = ""
+    private var lastTargetRow = -1
+    private var pendingScrollPos = -1
+    private var scrollFramePosted = false
 
-    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        setShadowLayer(4f * density, 0f, 1.5f * density, 0x44000000)
-    }
-    private val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF424242.toInt()
-        style = Paint.Style.FILL
-    }
     private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xDD212121.toInt()
     }
@@ -55,7 +63,7 @@ class FastScrollerView @JvmOverloads constructor(
         textAlign = Paint.Align.CENTER
     }
     private val rect = RectF()
-    private val arrowPath = Path()
+    private val handleBmp: Bitmap by lazy { buildHandleBitmap() }
 
     private val hideRunnable = Runnable {
         if (!dragging) {
@@ -71,36 +79,125 @@ class FastScrollerView @JvmOverloads constructor(
         }
     }
 
+    private val scrollApplyRunnable = Runnable {
+        scrollFramePosted = false
+        val pos = pendingScrollPos
+        if (pos >= 0 && dragging) {
+            target?.fastScrollToPosition(pos)
+        }
+    }
+
     init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null)
         alpha = 0f
     }
 
+    private fun buildHandleBitmap(): Bitmap {
+        val bw = ceil((handleW + shadowPad * 2f).toDouble()).toInt().coerceAtLeast(1)
+        val bh = ceil((handleH + shadowPad * 2f).toDouble()).toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+
+        val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            setShadowLayer(4f * density, 0f, 1.5f * density, 0x44000000)
+        }
+        val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF424242.toInt()
+            style = Paint.Style.FILL
+        }
+
+        val left = shadowPad
+        val top = shadowPad
+        val r = handleH / 2f
+        val pill = RectF(left, top, left + handleW + r, top + handleH)
+        c.drawRoundRect(pill, r, r, handlePaint)
+
+        val cy = top + handleH / 2f
+        val cx = left + handleW * 0.48f
+        val aw = 4.5f * density
+        val ah = 4f * density
+        val arrowPath = Path()
+
+        val upCy = cy - 8f * density
+        arrowPath.moveTo(cx, upCy - ah)
+        arrowPath.lineTo(cx - aw, upCy + ah * 0.6f)
+        arrowPath.lineTo(cx + aw, upCy + ah * 0.6f)
+        arrowPath.close()
+        c.drawPath(arrowPath, arrowPaint)
+
+        val dnCy = cy + 8f * density
+        arrowPath.reset()
+        arrowPath.moveTo(cx, dnCy + ah)
+        arrowPath.lineTo(cx - aw, dnCy - ah * 0.6f)
+        arrowPath.lineTo(cx + aw, dnCy - ah * 0.6f)
+        arrowPath.close()
+        c.drawPath(arrowPath, arrowPaint)
+
+        return bmp
+    }
+
     fun attach(rv: RecyclerView, provider: (Int) -> String) {
-        recycler = rv
-        labelProvider = provider
+        val rvTarget = object : FastScrollTarget {
+            override fun canFastScroll(): Boolean {
+                val count = rv.adapter?.itemCount ?: 0
+                if (count <= 0) return false
+                return rv.computeVerticalScrollRange() > rv.computeVerticalScrollExtent() + (24f * density)
+            }
+
+            override fun fastScrollItemCount(): Int = rv.adapter?.itemCount ?: 0
+
+            override fun fastScrollSpanCount(): Int =
+                (rv.layoutManager as? GridLayoutManager)?.spanCount ?: 1
+
+            override fun fastScrollFraction(): Float {
+                val range = rv.computeVerticalScrollRange()
+                val extent = rv.computeVerticalScrollExtent()
+                val offset = rv.computeVerticalScrollOffset()
+                val denom = (range - extent).coerceAtLeast(1)
+                return (offset.toFloat() / denom).coerceIn(0f, 1f)
+            }
+
+            override fun fastScrollToPosition(pos: Int) {
+                val lm = rv.layoutManager as? LinearLayoutManager
+                if (lm != null) {
+                    lm.scrollToPositionWithOffset(pos, 0)
+                } else {
+                    rv.scrollToPosition(pos)
+                }
+            }
+
+            override fun stopFastScroll() {
+                rv.stopScroll()
+            }
+        }
+        attach(rvTarget, provider)
         rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                if (dragging) return
-                if (!canScroll(recyclerView)) {
-                    hideImmediately()
-                    return
+                if (target === rvTarget) {
+                    onExternalScrollChanged()
                 }
-                val range = recyclerView.computeVerticalScrollRange()
-                val extent = recyclerView.computeVerticalScrollExtent()
-                val offset = recyclerView.computeVerticalScrollOffset()
-                val denom = (range - extent).coerceAtLeast(1)
-                thumbFraction = (offset.toFloat() / denom).coerceIn(0f, 1f)
-                showTemporarily()
-                invalidate()
             }
         })
     }
 
-    private fun canScroll(rv: RecyclerView): Boolean {
-        val count = rv.adapter?.itemCount ?: 0
-        if (count <= 0) return false
-        return rv.computeVerticalScrollRange() > rv.computeVerticalScrollExtent() + (24f * density)
+    fun attach(fastTarget: FastScrollTarget, provider: (Int) -> String) {
+        target = fastTarget
+        labelProvider = provider
+        if (!fastTarget.canFastScroll()) {
+            hideImmediately()
+        }
+    }
+
+    fun onExternalScrollChanged() {
+        if (dragging) return
+        val t = target ?: return
+        if (!t.canFastScroll()) {
+            hideImmediately()
+            return
+        }
+        thumbFraction = t.fastScrollFraction().coerceIn(0f, 1f)
+        showTemporarily()
+        invalidate()
     }
 
     private fun hideImmediately() {
@@ -130,37 +227,14 @@ class FastScrollerView @JvmOverloads constructor(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (!active && alpha <= 0f) return
-        val rv = recycler ?: return
-        if (!canScroll(rv)) return
+        val t = target ?: return
+        if (!t.canFastScroll()) return
 
         val cy = thumbCenterY()
         val left = width - handleW
         val top = cy - handleH / 2f
-        val r = handleH / 2f
 
-        // Pill handle anchored to right edge
-        rect.set(left, top, width + r, top + handleH)
-        canvas.drawRoundRect(rect, r, r, handlePaint)
-
-        // Up & Down arrows inside pill
-        val cx = left + handleW * 0.48f
-        val aw = 4.5f * density
-        val ah = 4f * density
-        val upCy = cy - 8f * density
-        arrowPath.reset()
-        arrowPath.moveTo(cx, upCy - ah)
-        arrowPath.lineTo(cx - aw, upCy + ah * 0.6f)
-        arrowPath.lineTo(cx + aw, upCy + ah * 0.6f)
-        arrowPath.close()
-        canvas.drawPath(arrowPath, arrowPaint)
-
-        val dnCy = cy + 8f * density
-        arrowPath.reset()
-        arrowPath.moveTo(cx, dnCy + ah)
-        arrowPath.lineTo(cx - aw, dnCy - ah * 0.6f)
-        arrowPath.lineTo(cx + aw, dnCy - ah * 0.6f)
-        arrowPath.close()
-        canvas.drawPath(arrowPath, arrowPaint)
+        canvas.drawBitmap(handleBmp, left - shadowPad, top - shadowPad, null)
 
         // Bubble label while dragging
         if (dragging && currentLabel.isNotEmpty()) {
@@ -193,8 +267,8 @@ class FastScrollerView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val rv = recycler ?: return false
-        if (!canScroll(rv)) return false
+        val t = target ?: return false
+        if (!t.canFastScroll()) return false
 
         val x = event.x
         val y = event.y
@@ -205,11 +279,13 @@ class FastScrollerView @JvmOverloads constructor(
                 val inHandle = active && x >= width - handleW - 10f * density &&
                     y >= cy - handleH && y <= cy + handleH
                 if (!inEdge && !inHandle) return false
-                rv.stopScroll()
+                t.stopFastScroll()
+                lastTargetRow = -1
+                pendingScrollPos = -1
                 dragging = true
                 onDragStateChanged?.invoke(true)
                 showTemporarily()
-                scrollFromY(y)
+                scrollFromY(y, immediate = true)
                 removeCallbacks(dragIdleRunnable)
                 postDelayed(dragIdleRunnable, 120)
                 invalidate()
@@ -217,7 +293,7 @@ class FastScrollerView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging) return false
-                scrollFromY(y)
+                scrollFromY(y, immediate = false)
                 removeCallbacks(dragIdleRunnable)
                 postDelayed(dragIdleRunnable, 120)
                 invalidate()
@@ -225,8 +301,12 @@ class FastScrollerView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!dragging) return false
-                rv.stopScroll()
+                t.stopFastScroll()
                 dragging = false
+                lastTargetRow = -1
+                pendingScrollPos = -1
+                removeCallbacks(scrollApplyRunnable)
+                scrollFramePosted = false
                 removeCallbacks(dragIdleRunnable)
                 onDragStateChanged?.invoke(false)
                 postDelayed(hideRunnable, 1800)
@@ -237,21 +317,29 @@ class FastScrollerView @JvmOverloads constructor(
         return false
     }
 
-    private fun scrollFromY(y: Float) {
-        val rv = recycler ?: return
-        val count = rv.adapter?.itemCount ?: return
+    private fun scrollFromY(y: Float, immediate: Boolean) {
+        val t = target ?: return
+        val count = t.fastScrollItemCount()
         if (count <= 0) return
 
         val usable = (height - handleH - trackPad * 2f).coerceAtLeast(1f)
         val topY = trackPad + handleH / 2f
         thumbFraction = ((y - topY) / usable).coerceIn(0f, 1f)
-        val targetPos = (thumbFraction * (count - 1)).roundToInt().coerceIn(0, count - 1)
-        val lm = rv.layoutManager as? LinearLayoutManager
-        if (lm != null) {
-            lm.scrollToPositionWithOffset(targetPos, 0)
-        } else {
-            rv.scrollToPosition(targetPos)
+        val span = t.fastScrollSpanCount().coerceAtLeast(1)
+        val rawPos = (thumbFraction * (count - 1)).roundToInt().coerceIn(0, count - 1)
+        val targetRow = rawPos / span
+        val snappedPos = (targetRow * span).coerceIn(0, count - 1)
+
+        if (targetRow != lastTargetRow) {
+            lastTargetRow = targetRow
+            pendingScrollPos = snappedPos
+            if (immediate) {
+                t.fastScrollToPosition(snappedPos)
+            } else if (!scrollFramePosted) {
+                scrollFramePosted = true
+                postOnAnimation(scrollApplyRunnable)
+            }
         }
-        currentLabel = labelProvider?.invoke(targetPos) ?: "${targetPos + 1} / $count"
+        currentLabel = labelProvider?.invoke(snappedPos) ?: "${snappedPos + 1} / $count"
     }
 }

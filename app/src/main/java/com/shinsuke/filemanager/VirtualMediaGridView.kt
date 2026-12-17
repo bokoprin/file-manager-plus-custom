@@ -1,0 +1,612 @@
+package com.shinsuke.filemanager
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.util.AttributeSet
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.widget.OverScroller
+import androidx.core.content.ContextCompat
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.ceil
+
+class VirtualMediaGridView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr), FastScrollTarget {
+
+    private data class VisibleWindow(
+        val firstIdx: Int,
+        val lastIdx: Int,
+        val gen: Int,
+        val highSpeed: Boolean
+    )
+
+    private class AtlasPool(
+        val tileDim: Int,
+        private val maxPages: Int
+    ) {
+        private val cols = 16
+        private val slotsPerPage = cols * cols // 256
+        private val pageDim = cols * tileDim
+        private val totalSlots = maxPages * slotsPerPage
+
+        private val pages = arrayOfNulls<Bitmap>(maxPages)
+        private val slotToHash = LongArray(totalSlots)
+        private val hashToLoc = ConcurrentHashMap<Long, Int>(totalSlots)
+        private var cursor = 0
+
+        @Synchronized
+        fun clear() {
+            hashToLoc.clear()
+            slotToHash.fill(0L)
+            cursor = 0
+            for (i in pages.indices) {
+                pages[i]?.let { if (!it.isRecycled) it.recycle() }
+                pages[i] = null
+            }
+        }
+
+        fun contains(hash: Long): Boolean = hashToLoc.containsKey(hash)
+
+        fun lookup(hash: Long, outSrc: Rect): Bitmap? {
+            val loc = hashToLoc[hash] ?: return null
+            val pageIdx = loc ushr 8
+            val slotIdx = loc and 0xFF
+            val bmp = pages.getOrNull(pageIdx) ?: return null
+            if (bmp.isRecycled) return null
+            val sx = (slotIdx % cols) * tileDim
+            val sy = (slotIdx / cols) * tileDim
+            outSrc.set(sx, sy, sx + tileDim, sy + tileDim)
+            return bmp
+        }
+
+        @Synchronized
+        fun fillBatch(hashes: List<Long>): Int {
+            if (hashes.isEmpty()) return 0
+            var totalHits = 0
+            var idx = 0
+            val n = hashes.size
+            while (idx < n) {
+                val pageIdx = cursor / slotsPerPage
+                val startSlot = cursor % slotsPerPage
+                val spaceInPage = slotsPerPage - startSlot
+                val count = (n - idx).coerceAtMost(spaceInPage)
+
+                var bmp = pages[pageIdx]
+                if (bmp == null || bmp.isRecycled) {
+                    bmp = Bitmap.createBitmap(pageDim, pageDim, Bitmap.Config.RGB_565)
+                    pages[pageIdx] = bmp
+                }
+
+                val batchHashes = LongArray(count)
+                val batchSlots = IntArray(count)
+                val hitMask = ByteArray(count)
+                for (i in 0 until count) {
+                    batchHashes[i] = hashes[idx + i]
+                    batchSlots[i] = startSlot + i
+                }
+
+                val hits = FmCore.fillAtlasFromMmap(batchHashes, batchSlots, bmp, tileDim, hitMask)
+                if (hits > 0) {
+                    totalHits += hits
+                    // Compact hits into the actually allocated slots? Even simpler:
+                    // only advance cursor over slots that hit if all hit, or mark all slots cleanly:
+                    // For simplicity and zero extra JNI calls, clear evicted hashes in the used range
+                    // and record hits at their written slot.
+                    for (i in 0 until count) {
+                        val absSlot = pageIdx * slotsPerPage + startSlot + i
+                        val oldHash = slotToHash[absSlot]
+                        if (oldHash != 0L) {
+                            hashToLoc.remove(oldHash, (pageIdx shl 8) or (startSlot + i))
+                            slotToHash[absSlot] = 0L
+                        }
+                        if (hitMask[i].toInt() != 0) {
+                            val h = batchHashes[i]
+                            slotToHash[absSlot] = h
+                            hashToLoc[h] = (pageIdx shl 8) or (startSlot + i)
+                        }
+                    }
+                    cursor = (cursor + count) % totalSlots
+                }
+                idx += count
+            }
+            return totalHits
+        }
+    }
+
+    private val density = resources.displayMetrics.density
+    private val padH = 2f * density
+    private val cellGap = 1f * density
+
+    private var entries: List<GridEntry> = emptyList()
+    private var mode: Int = MediaBrowserActivity.M_IMAGES
+    private var span: Int = 4
+    private var selectedKeys: Set<String> = emptySet()
+
+    var onItemClick: ((MediaRow) -> Unit)? = null
+    var onItemLongClick: ((MediaRow) -> Unit)? = null
+    var onPinchSpanDelta: ((Int) -> Unit)? = null
+    var onScrollChanged: (() -> Unit)? = null
+
+    private var scrollYPos = 0f
+    private val scroller = OverScroller(context)
+    private var highSpeed = false
+    private var isPinching = false
+    private var pinchScale = 1f
+    private var lastMoveY = 0f
+    private var lastMoveTimeNs = 0L
+
+    private val dataGen = AtomicInteger(0)
+    private val windowRef = AtomicReference<VisibleWindow?>(null)
+    private val wakeSem = Semaphore(1)
+    private val destroyed = AtomicBoolean(false)
+    private val inFlightDecodes = ConcurrentHashMap.newKeySet<Long>()
+
+    private val tier0 = AtlasPool(tileDim = 32, maxPages = 16)
+    private val tier1 = AtlasPool(tileDim = 64, maxPages = 12)
+
+    private val srcRect = Rect()
+    private val dstRect = RectF()
+    private val checkDstRect = RectF()
+
+    private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val placeholderPaint = Paint().apply {
+        color = 0xFF263238.toInt()
+        style = Paint.Style.FILL
+    }
+    private val selectOverlayPaint = Paint().apply {
+        color = ContextCompat.getColor(context, R.color.select_bg)
+        style = Paint.Style.FILL
+    }
+    private val dateBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ContextCompat.getColor(context, R.color.card_bg)
+        style = Paint.Style.FILL
+    }
+    private val dateYmPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ContextCompat.getColor(context, R.color.text_sub)
+        textAlign = Paint.Align.CENTER
+    }
+    private val dateDayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ContextCompat.getColor(context, R.color.text_main)
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val checkBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ContextCompat.getColor(context, R.color.accent)
+        style = Paint.Style.FILL
+    }
+    private val checkTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val loaderThread = Thread({
+        val appCtx = context.applicationContext
+        while (!destroyed.get()) {
+            try {
+                wakeSem.acquire()
+                wakeSem.drainPermits()
+            } catch (_: InterruptedException) {
+                break
+            }
+            if (destroyed.get()) break
+            val w = windowRef.get() ?: continue
+            val snapshot = entries
+            if (snapshot.isEmpty() || w.gen != dataGen.get()) continue
+
+            val prefetchPad = (span * 4).coerceAtLeast(32)
+            val from = (w.firstIdx - prefetchPad).coerceAtLeast(0)
+            val to = (w.lastIdx + prefetchPad).coerceAtMost(snapshot.size - 1)
+
+            val needTier0 = ArrayList<Long>(256)
+            for (i in from..to) {
+                if (w.gen != dataGen.get()) break
+                val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                val h = ThumbEngine.thumbHash(mode, item.row)
+                if (!tier0.contains(h) && !tier1.contains(h)) {
+                    needTier0.add(h)
+                }
+            }
+            if (needTier0.isNotEmpty() && w.gen == dataGen.get()) {
+                val hits = tier0.fillBatch(needTier0)
+                if (hits > 0) postInvalidateOnAnimation()
+            }
+
+            if (!w.highSpeed && w.gen == dataGen.get()) {
+                val visFrom = w.firstIdx.coerceAtLeast(0)
+                val visTo = (w.lastIdx + span * 2).coerceAtMost(snapshot.size - 1)
+                val needTier1 = ArrayList<Long>(256)
+                val needDecode = ArrayList<MediaRow>(32)
+                for (i in visFrom..visTo) {
+                    if (w.gen != dataGen.get()) break
+                    val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                    val h = ThumbEngine.thumbHash(mode, item.row)
+                    if (!tier1.contains(h)) {
+                        needTier1.add(h)
+                    }
+                }
+                if (needTier1.isNotEmpty() && w.gen == dataGen.get()) {
+                    val hits = tier1.fillBatch(needTier1)
+                    if (hits > 0) postInvalidateOnAnimation()
+                }
+                for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
+                    if (w.gen != dataGen.get()) break
+                    val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                    val h = ThumbEngine.thumbHash(mode, item.row)
+                    if (!tier1.contains(h) && inFlightDecodes.add(h)) {
+                        needDecode.add(item.row)
+                        if (needDecode.size >= 32) break
+                    }
+                }
+                for (row in needDecode) {
+                    val h = ThumbEngine.thumbHash(mode, row)
+                    ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) {
+                        inFlightDecodes.remove(h)
+                        signalLoader()
+                    }
+                }
+            }
+        }
+    }, "VirtualGridAtlas").apply {
+        isDaemon = true
+        start()
+    }
+
+    private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean {
+            scroller.forceFinished(true)
+            lastMoveY = e.y
+            lastMoveTimeNs = System.nanoTime()
+            return true
+        }
+
+        override fun onScroll(
+            e1: MotionEvent?,
+            e2: MotionEvent,
+            distanceX: Float,
+            distanceY: Float
+        ): Boolean {
+            val now = System.nanoTime()
+            val dtMs = ((now - lastMoveTimeNs) / 1_000_000L).coerceAtLeast(1L)
+            val vel = abs(distanceY) * 1000f / dtMs
+            lastMoveY = e2.y
+            lastMoveTimeNs = now
+
+            val nextScroll = (scrollYPos + distanceY).coerceIn(0f, maxScrollY())
+            if (nextScroll != scrollYPos) {
+                scrollYPos = nextScroll
+                updateSpeedState(vel)
+                updateVisibleWindow()
+                onScrollChanged?.invoke()
+                postInvalidateOnAnimation()
+            }
+            return true
+        }
+
+        override fun onFling(
+            e1: MotionEvent?,
+            e2: MotionEvent,
+            velocityX: Float,
+            velocityY: Float
+        ): Boolean {
+            val maxY = maxScrollY().toInt()
+            if (maxY <= 0) return false
+            val isFast = abs(velocityY) > height * 2.5f
+            setHighSpeedMode(isFast)
+            scroller.fling(
+                0,
+                scrollYPos.toInt(),
+                0,
+                (-velocityY).toInt(),
+                0,
+                0,
+                0,
+                maxY
+            )
+            postInvalidateOnAnimation()
+            return true
+        }
+
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            val row = hitTestRow(e.x, e.y) ?: return false
+            onItemClick?.invoke(row)
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            val row = hitTestRow(e.x, e.y) ?: return
+            onItemLongClick?.invoke(row)
+        }
+    })
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            isPinching = true
+            pinchScale = 1f
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            pinchScale *= detector.scaleFactor
+            if (pinchScale < 0.82f) {
+                onPinchSpanDelta?.invoke(1)
+                pinchScale = 1f
+            } else if (pinchScale > 1.22f) {
+                onPinchSpanDelta?.invoke(-1)
+                pinchScale = 1f
+            }
+            return true
+        }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            isPinching = false
+            pinchScale = 1f
+        }
+    })
+
+    fun setData(
+        newEntries: List<GridEntry>,
+        newMode: Int,
+        newSpan: Int,
+        newSelectedKeys: Set<String>
+    ) {
+        entries = newEntries
+        mode = newMode
+        span = newSpan.coerceAtLeast(1)
+        selectedKeys = newSelectedKeys
+        dataGen.incrementAndGet()
+        inFlightDecodes.clear()
+        scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
+        updateVisibleWindow()
+        invalidate()
+    }
+
+    fun setSelectedKeys(keys: Set<String>) {
+        selectedKeys = keys
+        invalidate()
+    }
+
+    fun clearAtlas() {
+        tier0.clear()
+        tier1.clear()
+        inFlightDecodes.clear()
+        dataGen.incrementAndGet()
+        updateVisibleWindow()
+        invalidate()
+    }
+
+    fun setExternalFastScrolling(fast: Boolean) {
+        setHighSpeedMode(fast)
+        if (!fast) {
+            updateVisibleWindow()
+            invalidate()
+        }
+    }
+
+    fun firstVisibleItemIndex(): Int {
+        val rh = rowHeight()
+        if (rh <= 0f || entries.isEmpty()) return 0
+        val firstRow = (scrollYPos / rh).toInt().coerceAtLeast(0)
+        return (firstRow * span).coerceIn(0, entries.size - 1)
+    }
+
+    fun scrollToItemIndex(pos: Int) {
+        val rh = rowHeight()
+        if (rh <= 0f || entries.isEmpty()) return
+        val row = (pos.coerceIn(0, entries.size - 1)) / span
+        scrollYPos = (row * rh).coerceIn(0f, maxScrollY())
+        updateVisibleWindow()
+        invalidate()
+    }
+
+    private fun rowHeight(): Float {
+        if (width <= 0 || span <= 0) return 0f
+        return (width - padH * 2f) / span
+    }
+
+    private fun totalRows(): Int {
+        if (entries.isEmpty() || span <= 0) return 0
+        return (entries.size + span - 1) / span
+    }
+
+    private fun maxScrollY(): Float {
+        val rh = rowHeight()
+        if (rh <= 0f || height <= 0) return 0f
+        return (totalRows() * rh - height).coerceAtLeast(0f)
+    }
+
+    private fun hitTestRow(x: Float, y: Float): MediaRow? {
+        val rh = rowHeight()
+        if (rh <= 0f || entries.isEmpty()) return null
+        val col = ((x - padH) / rh).toInt().coerceIn(0, span - 1)
+        val row = ((y + scrollYPos) / rh).toInt()
+        val idx = row * span + col
+        val entry = entries.getOrNull(idx) as? GridEntry.MediaItem ?: return null
+        return entry.row
+    }
+
+    private fun updateSpeedState(velPxPerSec: Float) {
+        val h = height.coerceAtLeast(1)
+        if (velPxPerSec > h * 2.5f) {
+            setHighSpeedMode(true)
+        } else if (velPxPerSec < h * 0.8f) {
+            setHighSpeedMode(false)
+        }
+    }
+
+    private fun setHighSpeedMode(fast: Boolean) {
+        if (highSpeed == fast) return
+        highSpeed = fast
+        ThumbEngine.setFastScrolling(fast)
+        ThumbEngine.setScrolling(fast)
+    }
+
+    private fun updateVisibleWindow() {
+        val rh = rowHeight()
+        if (rh <= 0f || entries.isEmpty()) return
+        val total = totalRows()
+        val firstRow = (scrollYPos / rh).toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
+        val lastRow = ((scrollYPos + height) / rh).toInt().coerceIn(firstRow, (total - 1).coerceAtLeast(0))
+        val firstIdx = (firstRow * span).coerceIn(0, entries.size - 1)
+        val lastIdx = ((lastRow + 1) * span - 1).coerceIn(firstIdx, entries.size - 1)
+        windowRef.set(VisibleWindow(firstIdx, lastIdx, dataGen.get(), highSpeed))
+        signalLoader()
+    }
+
+    private fun signalLoader() {
+        if (wakeSem.availablePermits() == 0) {
+            wakeSem.release()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
+        updateVisibleWindow()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (event.pointerCount >= 2 || isPinching) {
+            if (event.actionMasked == MotionEvent.ACTION_UP ||
+                event.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                isPinching = false
+            }
+            return true
+        }
+        val handled = gestureDetector.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP ||
+            event.actionMasked == MotionEvent.ACTION_CANCEL
+        ) {
+            if (scroller.isFinished && highSpeed) {
+                setHighSpeedMode(false)
+                updateVisibleWindow()
+                invalidate()
+            }
+        }
+        return handled || super.onTouchEvent(event)
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            scrollYPos = scroller.currY.toFloat().coerceIn(0f, maxScrollY())
+            updateSpeedState(scroller.currVelocity)
+            updateVisibleWindow()
+            onScrollChanged?.invoke()
+            postInvalidateOnAnimation()
+        } else if (highSpeed && !isPinching) {
+            setHighSpeedMode(false)
+            updateVisibleWindow()
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val list = entries
+        if (list.isEmpty() || span <= 0 || width <= 0) return
+        val cellSize = rowHeight()
+        if (cellSize <= 0f) return
+
+        val total = totalRows()
+        val firstRow = (scrollYPos / cellSize).toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
+        val lastRow = ((scrollYPos + height) / cellSize).toInt().coerceIn(firstRow, (total - 1).coerceAtLeast(0))
+
+        val compactDate = span >= 8
+        dateYmPaint.textSize = (if (compactDate) 7.5f else 10f) * density
+        dateDayPaint.textSize = (if (compactDate) 12f else 18f) * density
+
+        for (r in firstRow..lastRow) {
+            val rowTop = r * cellSize - scrollYPos + cellGap
+            val rowBottom = (r + 1) * cellSize - scrollYPos - cellGap
+            for (c in 0 until span) {
+                val idx = r * span + c
+                if (idx >= list.size) break
+                val left = padH + c * cellSize + cellGap
+                val right = padH + (c + 1) * cellSize - cellGap
+                dstRect.set(left, rowTop, right, rowBottom)
+
+                when (val entry = list[idx]) {
+                    is GridEntry.DateTile -> {
+                        canvas.drawRoundRect(dstRect, 4f * density, 4f * density, dateBgPaint)
+                        val cx = (left + right) * 0.5f
+                        val cy = (rowTop + rowBottom) * 0.5f
+                        canvas.drawText(entry.ym, cx, cy - 6f * density, dateYmPaint)
+                        canvas.drawText(entry.day, cx, cy + 7f * density, dateDayPaint)
+                        canvas.drawText(entry.dow, cx, cy + 17f * density, dateYmPaint)
+                    }
+                    is GridEntry.MediaItem -> {
+                        val row = entry.row
+                        val h = ThumbEngine.thumbHash(mode, row)
+                        val bmp = tier1.lookup(h, srcRect) ?: tier0.lookup(h, srcRect)
+                        if (bmp != null) {
+                            canvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
+                        } else {
+                            canvas.drawRect(dstRect, placeholderPaint)
+                        }
+                        val rk = if (row.id >= 0) "id:${row.id}" else "p:${row.path ?: row.name}"
+                        if (selectedKeys.contains(rk)) {
+                            canvas.drawRect(dstRect, selectOverlayPaint)
+                            val cr = (cellSize * 0.14f).coerceIn(6f * density, 12f * density)
+                            val ccx = right - cr - 3f * density
+                            val ccy = rowTop + cr + 3f * density
+                            canvas.drawCircle(ccx, ccy, cr, checkBgPaint)
+                            canvas.drawLine(ccx - cr * 0.45f, ccy, ccx - cr * 0.1f, ccy + cr * 0.35f, checkTickPaint)
+                            canvas.drawLine(ccx - cr * 0.1f, ccy + cr * 0.35f, ccx + cr * 0.45f, ccy - cr * 0.35f, checkTickPaint)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        destroyed.set(true)
+        wakeSem.release()
+        loaderThread.interrupt()
+        tier0.clear()
+        tier1.clear()
+        super.onDetachedFromWindow()
+    }
+
+    // ---- FastScrollTarget ----
+
+    override fun canFastScroll(): Boolean = maxScrollY() > 24f * density
+
+    override fun fastScrollItemCount(): Int = entries.size
+
+    override fun fastScrollSpanCount(): Int = span
+
+    override fun fastScrollFraction(): Float {
+        val m = maxScrollY()
+        if (m <= 0f) return 0f
+        return (scrollYPos / m).coerceIn(0f, 1f)
+    }
+
+    override fun fastScrollToPosition(pos: Int) {
+        setHighSpeedMode(true)
+        scrollToItemIndex(pos)
+    }
+
+    override fun stopFastScroll() {
+        scroller.forceFinished(true)
+    }
+}
