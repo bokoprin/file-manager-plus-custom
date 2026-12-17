@@ -115,6 +115,13 @@ object ThumbEngine {
     private val prefetchExec = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, prefetchQueue)
     private val packWriter = Executors.newSingleThreadExecutor()
     private val warmExec = Executors.newFixedThreadPool(4)
+    private val exifMissStreak = AtomicInteger(0)
+    private val exifProbeCounter = AtomicInteger(0)
+
+    private fun shouldTryExif(): Boolean {
+        if (exifMissStreak.get() < 12) return true
+        return (exifProbeCounter.incrementAndGet() and 127) == 0
+    }
 
     @Volatile
     private var fastScrolling = false
@@ -366,15 +373,21 @@ object ThumbEngine {
                             return
                         }
                     }
-                    if (mode == MediaBrowserActivity.M_IMAGES && row.path != null) {
+                    if (mode == MediaBrowserActivity.M_IMAGES && row.path != null && shouldTryExif()) {
                         val exifBytes = FmCore.extractExifThumb(row.path)
-                        if (exifBytes != null && exifBytes.isNotEmpty()) {
-                            val bmp = decodePackBytes(exifBytes, MICRO_DIM)
-                            if (bmp != null) {
-                                ok = saveUltraAndMicro(hash, bmp)
-                                return
-                            }
+                        val decoded = if (exifBytes != null && exifBytes.isNotEmpty()) {
+                            decodePackBytes(exifBytes, MICRO_DIM)
+                        } else {
+                            null
                         }
+                        if (decoded != null) {
+                            exifMissStreak.set(0)
+                            exifProbeCounter.set(0)
+                            val oriented = applyExifIfNeeded(row.path, decoded)
+                            ok = saveUltraAndMicro(hash, oriented)
+                            return
+                        }
+                        exifMissStreak.updateAndGet { minOf(it + 1, 12) }
                     }
                     val bmp = decodeDirect(appCtx, mode, uri, row.path, MICRO_DIM)
                     if (bmp != null) {
@@ -395,6 +408,8 @@ object ThumbEngine {
     fun clearAllCaches() {
         cancelWarmup()
         clearPending()
+        exifMissStreak.set(0)
+        exifProbeCounter.set(0)
         l1Cache.evictAll()
         synchronized(microPool) { microPool.clear() }
         FmCore.thumbCacheClear()
@@ -448,9 +463,12 @@ object ThumbEngine {
                     val sb = StringBuilder(8192)
                     val chunkCap = 256
                     val chunkHashes = LongArray(chunkCap)
+                    var zeroHitChunks = 0
+                    var chunkNo = 0
                     var idx = 0
                     while (idx < slice.size && wGen == warmGen.get()) {
                         val cEnd = (idx + chunkCap).coerceAtMost(slice.size)
+                        val tryExif = zeroHitChunks < 2 || (chunkNo and 7) == 0
                         sb.setLength(0)
                         var exifTodo = 0
                         for (j in idx until cEnd) {
@@ -463,17 +481,26 @@ object ThumbEngine {
                             }
                             val h = thumbHash(mode, row)
                             chunkHashes[j - idx] = h
-                            if ((FmCore.thumbCacheFlags(h) and 3) != 3) {
+                            if (tryExif && (FmCore.thumbCacheFlags(h) and 3) != 3) {
                                 sb.append(h).append('\u0001').append(path).append('\u0002')
                                 exifTodo++
                             }
                         }
-                        if (exifTodo > 0 && wGen == warmGen.get()) {
-                            FmCore.thumbWarmExifBatchGen(sb.toString(), rustGen)
+                        if (tryExif && exifTodo > 0 && wGen == warmGen.get()) {
+                            while (isScrolling.get() && wGen == warmGen.get()) {
+                                Thread.sleep(80)
+                            }
+                            if (wGen != warmGen.get()) return@execute
+                            val hits = FmCore.thumbWarmExifBatchGen(sb.toString(), rustGen)
+                            when {
+                                hits > 0 -> zeroHitChunks = 0
+                                exifTodo >= 32 -> zeroHitChunks++
+                            }
                         }
+                        chunkNo++
                         for (j in idx until cEnd) {
                             while (isScrolling.get() && wGen == warmGen.get()) {
-                                Thread.sleep(60)
+                                Thread.sleep(80)
                             }
                             if (wGen != warmGen.get()) return@execute
                             val h = chunkHashes[j - idx]
@@ -511,9 +538,12 @@ object ThumbEngine {
                     val sb = StringBuilder(8192)
                     val chunkCap = 256
                     val chunkHashes = LongArray(chunkCap)
+                    var zeroHitChunks = 0
+                    var chunkNo = 0
                     var idx = 0
                     while (idx < slice.size && wGen == warmGen.get()) {
                         val cEnd = (idx + chunkCap).coerceAtMost(slice.size)
+                        val tryExif = zeroHitChunks < 2 || (chunkNo and 7) == 0
                         sb.setLength(0)
                         var exifTodo = 0
                         for (j in idx until cEnd) {
@@ -521,17 +551,26 @@ object ThumbEngine {
                             val (key, path) = slice[j]
                             val h = fnv1a64(key)
                             chunkHashes[j - idx] = h
-                            if ((FmCore.thumbCacheFlags(h) and 3) != 3) {
+                            if (tryExif && (FmCore.thumbCacheFlags(h) and 3) != 3) {
                                 sb.append(h).append('\u0001').append(path).append('\u0002')
                                 exifTodo++
                             }
                         }
-                        if (exifTodo > 0 && wGen == warmGen.get()) {
-                            FmCore.thumbWarmExifBatchGen(sb.toString(), rustGen)
+                        if (tryExif && exifTodo > 0 && wGen == warmGen.get()) {
+                            while (isScrolling.get() && wGen == warmGen.get()) {
+                                Thread.sleep(80)
+                            }
+                            if (wGen != warmGen.get()) return@execute
+                            val hits = FmCore.thumbWarmExifBatchGen(sb.toString(), rustGen)
+                            when {
+                                hits > 0 -> zeroHitChunks = 0
+                                exifTodo >= 32 -> zeroHitChunks++
+                            }
                         }
+                        chunkNo++
                         for (j in idx until cEnd) {
                             while (isScrolling.get() && wGen == warmGen.get()) {
-                                Thread.sleep(60)
+                                Thread.sleep(80)
                             }
                             if (wGen != warmGen.get()) return@execute
                             val h = chunkHashes[j - idx]
