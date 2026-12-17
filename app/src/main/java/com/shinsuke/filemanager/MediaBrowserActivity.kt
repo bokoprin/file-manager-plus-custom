@@ -193,8 +193,11 @@ class MediaBrowserActivity : AppCompatActivity() {
         fastScroller.onDragStateChanged = { dragging ->
             ThumbEngine.setFastScrolling(dragging)
             if (!dragging) {
-                refreshVisibleAndPrefetch()
+                refreshVisibleAndPrefetch(forceDiskDecode = true)
             }
+        }
+        fastScroller.onDragIdle = {
+            refreshVisibleAndPrefetch(forceDiskDecode = true)
         }
 
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -446,7 +449,7 @@ class MediaBrowserActivity : AppCompatActivity() {
         }
     }
 
-    private fun refreshVisibleAndPrefetch() {
+    private fun refreshVisibleAndPrefetch(forceDiskDecode: Boolean = false) {
         val tSize = if (isShowingFolderList()) 192 else thumbTargetSize()
         for (i in 0 until recycler.childCount) {
             val child = recycler.getChildAt(i)
@@ -460,7 +463,7 @@ class MediaBrowserActivity : AppCompatActivity() {
                     val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
                     vh.thumb.tag = key
                     val uri = if (row.id >= 0) uriFor(row) else null
-                    ThumbEngine.load(this, key, mode, vh.thumb, uri, row.path, tSize)
+                    ThumbEngine.load(this, key, mode, vh.thumb, uri, row.path, tSize, forceDiskDecode)
                 }
                 is MediaListVH -> {
                     if (!isGridCategory()) continue
@@ -469,14 +472,14 @@ class MediaBrowserActivity : AppCompatActivity() {
                     val key = ThumbEngine.mediaKey(mode, row.id, row.path, row.name)
                     vh.icon.tag = key
                     val uri = if (row.id >= 0) uriFor(row) else null
-                    ThumbEngine.load(this, key, mode, vh.icon, uri, row.path, 112)
+                    ThumbEngine.load(this, key, mode, vh.icon, uri, row.path, 112, forceDiskDecode)
                 }
                 is FolderGridVH -> {
                     val b = filteredBuckets.getOrNull(pos) ?: continue
                     val key = "b:$mode:${b.bucketId}:${b.latestId}"
                     vh.thumb.tag = key
                     val uri = if (b.latestId >= 0) Media.uriFor(b.latestId, mode) else null
-                    ThumbEngine.load(this, key, mode, vh.thumb, uri, b.samplePath, 192)
+                    ThumbEngine.load(this, key, mode, vh.thumb, uri, b.samplePath, 192, forceDiskDecode)
                 }
             }
         }

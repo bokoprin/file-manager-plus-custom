@@ -28,6 +28,7 @@ class FastScrollerView @JvmOverloads constructor(
     private val bubbleGap = 12f * density
 
     var onDragStateChanged: ((Boolean) -> Unit)? = null
+    var onDragIdle: (() -> Unit)? = null
 
     private var recycler: RecyclerView? = null
     private var labelProvider: ((Int) -> String)? = null
@@ -61,6 +62,12 @@ class FastScrollerView @JvmOverloads constructor(
             animate().alpha(0f).setDuration(220).withEndAction {
                 active = false
             }.start()
+        }
+    }
+
+    private val dragIdleRunnable = Runnable {
+        if (dragging) {
+            onDragIdle?.invoke()
         }
     }
 
@@ -203,12 +210,16 @@ class FastScrollerView @JvmOverloads constructor(
                 onDragStateChanged?.invoke(true)
                 showTemporarily()
                 scrollFromY(y)
+                removeCallbacks(dragIdleRunnable)
+                postDelayed(dragIdleRunnable, 120)
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging) return false
                 scrollFromY(y)
+                removeCallbacks(dragIdleRunnable)
+                postDelayed(dragIdleRunnable, 120)
                 invalidate()
                 return true
             }
@@ -216,6 +227,7 @@ class FastScrollerView @JvmOverloads constructor(
                 if (!dragging) return false
                 rv.stopScroll()
                 dragging = false
+                removeCallbacks(dragIdleRunnable)
                 onDragStateChanged?.invoke(false)
                 postDelayed(hideRunnable, 1800)
                 invalidate()
