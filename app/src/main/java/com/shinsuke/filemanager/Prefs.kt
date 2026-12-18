@@ -67,6 +67,10 @@ object Prefs {
         get() = sp.getBoolean("apps_sort_asc", true)
         set(v) { sp.edit().putBoolean("apps_sort_asc", v).apply() }
 
+    var viewerScrubSpeed: Int
+        get() = sp.getInt("viewer_scrub_speed", 1).coerceIn(1, 5)
+        set(v) { sp.edit().putInt("viewer_scrub_speed", v.coerceIn(1, 5)).apply() }
+
     fun favorites(ctx: Context): MutableSet<String> =
         HashSet(ctx.getSharedPreferences(F, Context.MODE_PRIVATE).getStringSet("favs", emptySet()) ?: emptySet())
 

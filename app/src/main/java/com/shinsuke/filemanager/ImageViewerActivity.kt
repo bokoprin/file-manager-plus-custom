@@ -82,6 +82,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private lateinit var tvScrubCounter: TextView
     private lateinit var tvTitle: TextView
     private lateinit var tvCounter: TextView
+    private lateinit var btnScrubSpeed: TextView
     private lateinit var tvInfo: TextView
 
     private val items = ArrayList<ViewerItem>()
@@ -93,6 +94,7 @@ class ImageViewerActivity : AppCompatActivity() {
     @Volatile private var hiddenScrubbing = false
     private var lastDir = 0
     private var scrubStepCount = 0
+    private var scrubSpeed = 1
     private val scrubGeneration = AtomicLong(0L)
     private val infoGen = AtomicInteger(0)
 
@@ -103,6 +105,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private var scrubDownY = 0f
     private var lastTouchX = 0f
     private var hiddenScrollX = 0f
+    private var lastFlingX = 0
     private var scrubZoneHeightPx = 0f
     private var touchSlopPx = 0f
     private var thumbSpanPx = 1f
@@ -176,6 +179,7 @@ class ImageViewerActivity : AppCompatActivity() {
         maxFlingVelocityPx = vc.scaledMaximumFlingVelocity
         thumbSpanPx = (58f * dm.density).coerceAtLeast(1f)
         hiddenScroller = OverScroller(this)
+        scrubSpeed = Prefs.viewerScrubSpeed
 
         items.addAll(ViewerSession.items)
         if (items.isEmpty()) {
@@ -193,7 +197,14 @@ class ImageViewerActivity : AppCompatActivity() {
         tvScrubCounter = findViewById(R.id.tvScrubCounter)
         tvTitle = findViewById(R.id.tvTitle)
         tvCounter = findViewById(R.id.tvCounter)
+        btnScrubSpeed = findViewById(R.id.btnScrubSpeed)
         tvInfo = findViewById(R.id.tvInfo)
+        updateScrubSpeedUi()
+        btnScrubSpeed.setOnClickListener {
+            scrubSpeed = if (scrubSpeed >= 5) 1 else scrubSpeed + 1
+            Prefs.viewerScrubSpeed = scrubSpeed
+            updateScrubSpeedUi()
+        }
         pager = findViewById(R.id.pager)
         scrubPreview = findViewById(R.id.scrubPreview)
         thumbStrip = findViewById(R.id.thumbStrip)
@@ -206,7 +217,27 @@ class ImageViewerActivity : AppCompatActivity() {
         pager.adapter = adapter
         layoutMgr.scrollToPositionWithOffset(currentPos, 0)
 
-        thumbMgr = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        thumbMgr = object : LinearLayoutManager(this, HORIZONTAL, false) {
+            override fun scrollHorizontallyBy(
+                dx: Int,
+                recycler: RecyclerView.Recycler,
+                state: RecyclerView.State
+            ): Int {
+                val mult = scrubSpeed
+                if (mult <= 1 || dx == 0) {
+                    return super.scrollHorizontallyBy(dx, recycler, state)
+                }
+                val scaledDx = dx * mult
+                val consumedScaled = super.scrollHorizontallyBy(scaledDx, recycler, state)
+                if (consumedScaled == 0) return 0
+                return if (consumedScaled == scaledDx) {
+                    dx
+                } else {
+                    val approx = consumedScaled / mult
+                    if (approx != 0) approx else if (consumedScaled > 0) 1 else -1
+                }
+            }
+        }
         thumbStrip.layoutManager = thumbMgr
         thumbAdapter = ThumbStripAdapter()
         thumbStrip.adapter = thumbAdapter
@@ -294,6 +325,11 @@ class ImageViewerActivity : AppCompatActivity() {
         prefetchAround(currentPos, 0)
     }
 
+    private fun updateScrubSpeedUi() {
+        btnScrubSpeed.text = "${scrubSpeed}x"
+        btnScrubSpeed.setTextColor(if (scrubSpeed > 1) 0xFF80D8FF.toInt() else 0xFFFFFFFF.toInt())
+    }
+
     private fun maxHiddenScrollX(): Float = ((items.size - 1).coerceAtLeast(0)) * thumbSpanPx
 
     private fun recycleVelocityTracker() {
@@ -315,11 +351,19 @@ class ImageViewerActivity : AppCompatActivity() {
         override fun run() {
             if (!hiddenFlinging) return
             if (hiddenScroller.computeScrollOffset()) {
-                hiddenScrollX = hiddenScroller.currX.toFloat().coerceIn(0f, maxHiddenScrollX())
-                applyHiddenScrollPosition()
-                if (!hiddenScroller.isFinished) {
-                    rootView.postOnAnimation(this)
-                    return
+                val currX = hiddenScroller.currX
+                val delta = (currX - lastFlingX) * scrubSpeed.toFloat()
+                lastFlingX = currX
+                val nextScrollX = (hiddenScrollX + delta).coerceIn(0f, maxHiddenScrollX())
+                if (delta != 0f && nextScrollX == hiddenScrollX) {
+                    hiddenScroller.abortAnimation()
+                } else {
+                    hiddenScrollX = nextScrollX
+                    applyHiddenScrollPosition()
+                    if (!hiddenScroller.isFinished) {
+                        rootView.postOnAnimation(this)
+                        return
+                    }
                 }
             }
             hiddenFlinging = false
@@ -427,7 +471,7 @@ class ImageViewerActivity : AppCompatActivity() {
                                     scrubCandidate = false
                                     scrubStepCount = 0
                                     clearFullDecodeQueue()
-                                    hiddenScrollX = (currentPos * thumbSpanPx - dx).coerceIn(0f, maxHiddenScrollX())
+                                    hiddenScrollX = (currentPos * thumbSpanPx - dx * scrubSpeed).coerceIn(0f, maxHiddenScrollX())
                                     lastTouchX = x
                                     showScrubPreview(currentPos)
                                     tvScrubCounter.text = "${currentPos + 1} / ${items.size}"
@@ -467,7 +511,7 @@ class ImageViewerActivity : AppCompatActivity() {
                         val x = ev.getX(pIdx)
                         val stepDx = x - lastTouchX
                         lastTouchX = x
-                        hiddenScrollX = (hiddenScrollX - stepDx).coerceIn(0f, maxHiddenScrollX())
+                        hiddenScrollX = (hiddenScrollX - stepDx * scrubSpeed).coerceIn(0f, maxHiddenScrollX())
                         applyHiddenScrollPosition()
                     }
                     return true
@@ -480,14 +524,14 @@ class ImageViewerActivity : AppCompatActivity() {
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     if (kotlin.math.abs(vx) >= minFlingVelocityPx && items.size > 1) {
                         hiddenScroller.abortAnimation()
-                        val maxScroll = maxHiddenScrollX().toInt()
+                        lastFlingX = 0
                         hiddenScroller.fling(
-                            hiddenScrollX.toInt().coerceIn(0, maxScroll),
+                            0,
                             0,
                             (-vx).toInt(),
                             0,
-                            0,
-                            maxScroll,
+                            Int.MIN_VALUE / 4,
+                            Int.MAX_VALUE / 4,
                             0,
                             0
                         )
