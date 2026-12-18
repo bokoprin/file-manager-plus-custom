@@ -82,7 +82,6 @@ class ImageViewerActivity : AppCompatActivity() {
     private lateinit var tvScrubCounter: TextView
     private lateinit var tvTitle: TextView
     private lateinit var tvCounter: TextView
-    private lateinit var btnScrubSpeed: TextView
     private lateinit var tvInfo: TextView
 
     private val items = ArrayList<ViewerItem>()
@@ -98,8 +97,14 @@ class ImageViewerActivity : AppCompatActivity() {
     private val scrubGeneration = AtomicLong(0L)
     private val infoGen = AtomicInteger(0)
 
-    // Gesture arbitration & inertia fling state for bottom fullscreen scrub
-    private var scrubCandidate = false
+    // Gesture arbitration & inertia fling state for bottom fullscreen scrub & vertical speed slide
+    private var gestureCandidate = false
+    private var canHiddenScrubCandidate = false
+    private var canSpeedSlideCandidate = false
+    private var speedSliding = false
+    private var speedSlideStartY = 0f
+    private var speedSlideStartVal = 1
+    private var speedStepPx = 1f
     private var consumeUntilUp = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var scrubDownX = 0f
@@ -117,23 +122,24 @@ class ImageViewerActivity : AppCompatActivity() {
     private var velocityTracker: VelocityTracker? = null
     @Volatile private var hiddenFlinging = false
 
-    // Gesture state for bottom thumbStrip scaled drag/fling
-    private var stripDragging = false
+    // Gesture & custom inertia fling state for bottom thumbStrip scaled drag/fling
+    @Volatile private var stripDragging = false
     private var stripPointerId = MotionEvent.INVALID_POINTER_ID
     private var stripDownX = 0f
     private var stripDownY = 0f
     private var stripLastX = 0f
+    private var stripLastFlingX = 0
+    private var stripFlingSpeed = 1
+    private lateinit var stripScroller: OverScroller
     private var stripVelocityTracker: VelocityTracker? = null
+    @Volatile private var stripFlinging = false
 
-    // Gesture state for btnScrubSpeed vertical slide & tap reset
-    private var speedStepPx = 1f
-    private var speedPointerId = MotionEvent.INVALID_POINTER_ID
-    private var speedDragStartX = 0f
-    private var speedDragStartY = 0f
-    private var speedDragStartVal = 1
-    private var speedTapCandidate = false
-    private var speedDragging = false
-    private var speedGestureCancelled = false
+    private val barLoc = IntArray(2)
+    private val hideSpeedBadgeRunnable = Runnable {
+        if (::tvScrubCounter.isInitialized && !isScrubbing() && !speedSliding) {
+            hideScrubCounter()
+        }
+    }
 
     private var pendingDeleteKeys: Set<String> = emptySet()
     private var isDeleting = false
@@ -198,8 +204,9 @@ class ImageViewerActivity : AppCompatActivity() {
         minFlingVelocityPx = vc.scaledMinimumFlingVelocity
         maxFlingVelocityPx = vc.scaledMaximumFlingVelocity
         thumbSpanPx = (58f * dm.density).coerceAtLeast(1f)
-        speedStepPx = (24f * dm.density).coerceAtLeast(1f)
+        speedStepPx = (32f * dm.density).coerceAtLeast(1f)
         hiddenScroller = OverScroller(this)
+        stripScroller = OverScroller(this)
         scrubSpeed = Prefs.viewerScrubSpeed
 
         items.addAll(ViewerSession.items)
@@ -218,109 +225,7 @@ class ImageViewerActivity : AppCompatActivity() {
         tvScrubCounter = findViewById(R.id.tvScrubCounter)
         tvTitle = findViewById(R.id.tvTitle)
         tvCounter = findViewById(R.id.tvCounter)
-        btnScrubSpeed = findViewById(R.id.btnScrubSpeed)
         tvInfo = findViewById(R.id.tvInfo)
-        updateScrubSpeedUi()
-        btnScrubSpeed.setOnClickListener { v ->
-            if (scrubSpeed != 1) {
-                scrubSpeed = 1
-                Prefs.viewerScrubSpeed = 1
-                updateScrubSpeedUi()
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            }
-        }
-        btnScrubSpeed.setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                    speedPointerId = ev.getPointerId(0)
-                    speedDragStartX = ev.rawX
-                    speedDragStartY = ev.rawY
-                    speedDragStartVal = scrubSpeed
-                    speedTapCandidate = true
-                    speedDragging = false
-                    speedGestureCancelled = false
-                    v.isPressed = true
-                    true
-                }
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    speedGestureCancelled = true
-                    speedDragging = false
-                    speedTapCandidate = false
-                    v.isPressed = false
-                    hideScrubCounter()
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (speedGestureCancelled) return@setOnTouchListener true
-                    if (ev.pointerCount > 1 || ev.findPointerIndex(speedPointerId) < 0) {
-                        speedGestureCancelled = true
-                        speedDragging = false
-                        speedTapCandidate = false
-                        v.isPressed = false
-                        hideScrubCounter()
-                        return@setOnTouchListener true
-                    }
-                    val dx = ev.rawX - speedDragStartX
-                    val dy = speedDragStartY - ev.rawY
-                    if (kotlin.math.abs(dx) > touchSlopPx || kotlin.math.abs(dy) > touchSlopPx) {
-                        speedTapCandidate = false
-                        v.isPressed = false
-                    }
-                    if (!speedDragging && kotlin.math.abs(dy) > touchSlopPx && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
-                        speedDragging = true
-                        tvScrubCounter.text = "速度 ${scrubSpeed}x"
-                        tvScrubCounter.translationY = -bottomBar.height.toFloat()
-                        tvScrubCounter.visibility = View.VISIBLE
-                    }
-                    if (speedDragging) {
-                        val steps = (dy / speedStepPx).toInt()
-                        val next = (speedDragStartVal + steps).coerceIn(1, 5)
-                        if (next != scrubSpeed) {
-                            scrubSpeed = next
-                            updateScrubSpeedUi()
-                            tvScrubCounter.text = "速度 ${scrubSpeed}x"
-                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                    v.isPressed = false
-                    val wasCancelled = speedGestureCancelled
-                    val wasDragging = speedDragging
-                    val wasTap = speedTapCandidate
-                    speedGestureCancelled = false
-                    speedDragging = false
-                    speedTapCandidate = false
-                    speedPointerId = MotionEvent.INVALID_POINTER_ID
-                    if (!wasCancelled) {
-                        if (wasDragging) {
-                            Prefs.viewerScrubSpeed = scrubSpeed
-                            hideScrubCounter()
-                        } else if (wasTap) {
-                            v.performClick()
-                        }
-                    }
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-                    v.isPressed = false
-                    if (speedDragging) {
-                        Prefs.viewerScrubSpeed = scrubSpeed
-                    }
-                    speedGestureCancelled = false
-                    speedDragging = false
-                    speedTapCandidate = false
-                    speedPointerId = MotionEvent.INVALID_POINTER_ID
-                    hideScrubCounter()
-                    true
-                }
-                else -> false
-            }
-        }
         pager = findViewById(R.id.pager)
         scrubPreview = findViewById(R.id.scrubPreview)
         thumbStrip = findViewById(R.id.thumbStrip)
@@ -364,6 +269,9 @@ class ImageViewerActivity : AppCompatActivity() {
 
         thumbStrip.addOnItemTouchListener(object : RecyclerView.OnItemTouchListener {
             override fun onInterceptTouchEvent(rv: RecyclerView, ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN && stripFlinging) {
+                    stopAndFinishStripFling()
+                }
                 if (scrubSpeed <= 1) return false
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -433,9 +341,24 @@ class ImageViewerActivity : AppCompatActivity() {
                         stripVelocityTracker = null
                         stripDragging = false
                         stripPointerId = MotionEvent.INVALID_POINTER_ID
-                        val flung = kotlin.math.abs(vx) >= minFlingVelocityPx &&
-                            rv.fling((-vx * scrubSpeed).toInt(), 0)
-                        if (!flung && !draggingStrip) {
+                        if (kotlin.math.abs(vx) >= minFlingVelocityPx && items.size > 1) {
+                            stripScroller.abortAnimation()
+                            stripLastFlingX = 0
+                            stripFlingSpeed = scrubSpeed
+                            stripScroller.fling(
+                                0,
+                                0,
+                                (-vx).toInt(),
+                                0,
+                                Int.MIN_VALUE / 4,
+                                Int.MAX_VALUE / 4,
+                                0,
+                                0
+                            )
+                            stripFlinging = true
+                            rv.removeCallbacks(stripFlingRunnable)
+                            rv.postOnAnimation(stripFlingRunnable)
+                        } else if (!draggingStrip) {
                             finishScrub()
                         }
                     }
@@ -444,7 +367,7 @@ class ImageViewerActivity : AppCompatActivity() {
                         stripVelocityTracker = null
                         stripDragging = false
                         stripPointerId = MotionEvent.INVALID_POINTER_ID
-                        if (!draggingStrip) {
+                        if (!draggingStrip && !stripFlinging) {
                             finishScrub()
                         }
                     }
@@ -462,13 +385,13 @@ class ImageViewerActivity : AppCompatActivity() {
                     scrubStepCount = 0
                     clearFullDecodeQueue()
                     showScrubPreview(currentPos)
-                } else if (!draggingStrip && wasDragging && !stripDragging) {
+                } else if (!draggingStrip && wasDragging && !stripDragging && !stripFlinging) {
                     finishScrub()
                 }
             }
 
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                if (!draggingStrip && !stripDragging) return
+                if (!draggingStrip && !stripDragging && !stripFlinging) return
                 val centerX = rv.width / 2
                 var bestPos = RecyclerView.NO_POSITION
                 var bestDist = Int.MAX_VALUE
@@ -513,15 +436,137 @@ class ImageViewerActivity : AppCompatActivity() {
         prefetchAround(currentPos, 0)
     }
 
-    private fun updateScrubSpeedUi() {
-        btnScrubSpeed.text = "${scrubSpeed}x"
-        btnScrubSpeed.setTextColor(if (scrubSpeed > 1) 0xFF80D8FF.toInt() else 0xFFFFFFFF.toInt())
-        btnScrubSpeed.contentDescription = "スクロール速度 ${scrubSpeed}倍、上下スライドで変更、タップで1倍に戻す"
-    }
+    private fun isScrubbing(): Boolean =
+        draggingStrip || stripDragging || stripFlinging || hiddenScrubbing
 
     private fun hideScrubCounter() {
+        if (::rootView.isInitialized) {
+            rootView.removeCallbacks(hideSpeedBadgeRunnable)
+        }
         tvScrubCounter.visibility = View.GONE
         tvScrubCounter.translationY = 0f
+    }
+
+    private fun updateScrubCounterText() {
+        tvCounter.text = if (scrubSpeed > 1) {
+            "${currentPos + 1} / ${items.size}  ${scrubSpeed}x"
+        } else {
+            "${currentPos + 1} / ${items.size}"
+        }
+    }
+
+    private fun applySpeedSlide(y: Float) {
+        val dy = speedSlideStartY - y
+        val steps = (dy / speedStepPx).toInt()
+        val next = (speedSlideStartVal + steps).coerceIn(1, 5)
+        if (next == scrubSpeed) return
+        scrubSpeed = next
+        updateScrubCounterText()
+        tvScrubCounter.text = "速度 ${scrubSpeed}x"
+        rootView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    private fun finishSpeedSlide(commit: Boolean) {
+        if (!speedSliding) return
+        if (commit) {
+            Prefs.viewerScrubSpeed = scrubSpeed
+        } else {
+            scrubSpeed = speedSlideStartVal
+            updateScrubCounterText()
+        }
+        speedSliding = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        hideScrubCounter()
+    }
+
+    private fun resetScrubSpeedToOne() {
+        gestureCandidate = false
+        canHiddenScrubCandidate = false
+        canSpeedSlideCandidate = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        recycleVelocityTracker()
+
+        scrubSpeed = 1
+        Prefs.viewerScrubSpeed = 1
+        updateScrubCounterText()
+        rootView.removeCallbacks(hideSpeedBadgeRunnable)
+        tvScrubCounter.text = "速度 1x"
+        tvScrubCounter.translationY = if (barsVisible) -bottomBar.height.toFloat() else 0f
+        tvScrubCounter.visibility = View.VISIBLE
+        rootView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        rootView.postDelayed(hideSpeedBadgeRunnable, 700L)
+    }
+
+    private fun isTouchOnBars(ev: MotionEvent): Boolean {
+        if (!barsVisible) return false
+        val rx = ev.rawX
+        val ry = ev.rawY
+        if (topBar.visibility == View.VISIBLE) {
+            topBar.getLocationOnScreen(barLoc)
+            if (rx >= barLoc[0] && rx <= barLoc[0] + topBar.width &&
+                ry >= barLoc[1] && ry <= barLoc[1] + topBar.height
+            ) {
+                return true
+            }
+        }
+        if (bottomBar.visibility == View.VISIBLE) {
+            bottomBar.getLocationOnScreen(barLoc)
+            if (rx >= barLoc[0] && rx <= barLoc[0] + bottomBar.width &&
+                ry >= barLoc[1] && ry <= barLoc[1] + bottomBar.height
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun stopStripFling() {
+        stripFlinging = false
+        if (::thumbStrip.isInitialized) {
+            thumbStrip.removeCallbacks(stripFlingRunnable)
+        }
+        if (::stripScroller.isInitialized) {
+            stripScroller.abortAnimation()
+        }
+    }
+
+    private fun stopAndFinishStripFling() {
+        if (!stripFlinging) return
+        stopStripFling()
+        if (!draggingStrip && !stripDragging && !hiddenScrubbing) {
+            finishScrub()
+        }
+    }
+
+    private val stripFlingRunnable = object : Runnable {
+        override fun run() {
+            if (!stripFlinging) return
+            if (isFinishing || isDestroyed || isSelecting() || isDeleting || items.size <= 1) {
+                stopAndFinishStripFling()
+                return
+            }
+            if (stripScroller.computeScrollOffset()) {
+                val currX = stripScroller.currX
+                val delta = (currX - stripLastFlingX) * stripFlingSpeed
+                stripLastFlingX = currX
+                if (delta != 0) {
+                    val dir = if (delta > 0) 1 else -1
+                    if (!thumbStrip.canScrollHorizontally(dir)) {
+                        stripScroller.abortAnimation()
+                    } else {
+                        thumbStrip.scrollBy(delta, 0)
+                    }
+                }
+                if (!stripScroller.isFinished) {
+                    thumbStrip.postOnAnimation(this)
+                    return
+                }
+            }
+            stripFlinging = false
+            if (!draggingStrip && !stripDragging && !hiddenScrubbing) {
+                finishScrub()
+            }
+        }
     }
 
     private fun maxHiddenScrollX(): Float = ((items.size - 1).coerceAtLeast(0)) * thumbSpanPx
@@ -584,21 +629,10 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (barsVisible || isSelecting() || items.size <= 1) {
-            if (hiddenScrubbing || hiddenFlinging || scrubCandidate || consumeUntilUp) {
-                stopHiddenFling()
-                recycleVelocityTracker()
-                hiddenScrubbing = false
-                scrubCandidate = false
-                consumeUntilUp = false
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                hideScrubCounter()
-                finishScrub()
-            }
-            return super.dispatchTouchEvent(ev)
-        }
-
         val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN && stripFlinging) {
+            stopAndFinishStripFling()
+        }
         if (consumeUntilUp) {
             when (action) {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -612,6 +646,35 @@ class ImageViewerActivity : AppCompatActivity() {
             }
         }
 
+        if (isSelecting() || items.size <= 1) {
+            if (hiddenScrubbing || hiddenFlinging || stripFlinging || stripDragging || gestureCandidate || speedSliding) {
+                stopHiddenFling()
+                stopStripFling()
+                stripDragging = false
+                stripPointerId = MotionEvent.INVALID_POINTER_ID
+                recycleVelocityTracker()
+                hiddenScrubbing = false
+                gestureCandidate = false
+                canHiddenScrubCandidate = false
+                canSpeedSlideCandidate = false
+                speedSliding = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                hideScrubCounter()
+                finishScrub()
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
+        if (barsVisible && (hiddenScrubbing || hiddenFlinging)) {
+            stopHiddenFling()
+            recycleVelocityTracker()
+            hiddenScrubbing = false
+            canHiddenScrubCandidate = false
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            hideScrubCounter()
+            finishScrub()
+        }
+
         var resumeScrollBaseX = Float.NaN
         if (hiddenFlinging) {
             if (action != MotionEvent.ACTION_DOWN) {
@@ -620,61 +683,105 @@ class ImageViewerActivity : AppCompatActivity() {
             resumeScrollBaseX = hiddenScrollX.coerceIn(0f, maxHiddenScrollX())
             stopHiddenFling()
             hiddenScrubbing = false
-            scrubCandidate = false
+            gestureCandidate = false
+            canHiddenScrubCandidate = false
+            canSpeedSlideCandidate = false
             activePointerId = MotionEvent.INVALID_POINTER_ID
             hideScrubCounter()
             finishScrub()
         }
 
+        if (speedSliding) {
+            when (action) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    finishSpeedSlide(commit = false)
+                    consumeUntilUp = true
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val pIdx = ev.findPointerIndex(activePointerId)
+                    if (pIdx >= 0) {
+                        applySpeedSlide(ev.getY(pIdx))
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val pIdx = ev.findPointerIndex(activePointerId)
+                    if (pIdx >= 0) {
+                        applySpeedSlide(ev.getY(pIdx))
+                    }
+                    finishSpeedSlide(commit = true)
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    finishSpeedSlide(commit = false)
+                    return true
+                }
+            }
+            return true
+        }
+
         if (!hiddenScrubbing) {
             when (action) {
                 MotionEvent.ACTION_DOWN -> {
-                    scrubCandidate = !isCurrentZoomed() && ev.y >= (rootView.height - scrubZoneHeightPx)
-                    if (scrubCandidate) {
+                    canHiddenScrubCandidate = !barsVisible && !isCurrentZoomed() && ev.y >= (rootView.height - scrubZoneHeightPx)
+                    canSpeedSlideCandidate = !isCurrentZoomed() && !isTouchOnBars(ev)
+                    gestureCandidate = canHiddenScrubCandidate || canSpeedSlideCandidate
+                    if (gestureCandidate) {
                         activePointerId = ev.getPointerId(0)
                         scrubDownX = ev.x
                         scrubDownY = ev.y
                         lastTouchX = ev.x
-                        if (!resumeScrollBaseX.isNaN()) {
-                            hiddenScrollX = resumeScrollBaseX
-                        } else {
-                            hiddenScrollX = (currentPos * thumbSpanPx).coerceIn(0f, maxHiddenScrollX())
+                        if (canHiddenScrubCandidate) {
+                            hiddenScrollX = if (!resumeScrollBaseX.isNaN()) {
+                                resumeScrollBaseX
+                            } else {
+                                (currentPos * thumbSpanPx).coerceIn(0f, maxHiddenScrollX())
+                            }
+                            recycleVelocityTracker()
+                            velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
                         }
-                        recycleVelocityTracker()
-                        velocityTracker = VelocityTracker.obtain().also { it.addMovement(ev) }
                     }
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    scrubCandidate = false
+                    gestureCandidate = false
+                    canHiddenScrubCandidate = false
+                    canSpeedSlideCandidate = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     recycleVelocityTracker()
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (scrubCandidate) {
+                    if (gestureCandidate) {
                         if (ev.pointerCount > 1 || isCurrentZoomed()) {
-                            scrubCandidate = false
+                            gestureCandidate = false
+                            canHiddenScrubCandidate = false
+                            canSpeedSlideCandidate = false
                             activePointerId = MotionEvent.INVALID_POINTER_ID
                             recycleVelocityTracker()
                         } else {
-                            velocityTracker?.addMovement(ev)
+                            if (canHiddenScrubCandidate) {
+                                velocityTracker?.addMovement(ev)
+                            }
                             val pIdx = ev.findPointerIndex(activePointerId)
                             if (pIdx >= 0) {
                                 val x = ev.getX(pIdx)
+                                val y = ev.getY(pIdx)
                                 val dx = x - scrubDownX
-                                val dy = ev.getY(pIdx) - scrubDownY
-                                if (kotlin.math.abs(dy) > touchSlopPx && kotlin.math.abs(dy) >= kotlin.math.abs(dx)) {
-                                    scrubCandidate = false
-                                    activePointerId = MotionEvent.INVALID_POINTER_ID
-                                    recycleVelocityTracker()
-                                } else if (kotlin.math.abs(dx) > touchSlopPx && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                                val dy = y - scrubDownY
+                                val absDx = kotlin.math.abs(dx)
+                                val absDy = kotlin.math.abs(dy)
+                                if (canHiddenScrubCandidate && absDx > touchSlopPx && absDx > absDy) {
                                     hiddenScrubbing = true
-                                    scrubCandidate = false
+                                    gestureCandidate = false
+                                    canHiddenScrubCandidate = false
+                                    canSpeedSlideCandidate = false
                                     scrubStepCount = 0
                                     scrubInitialPos = currentPos
                                     clearFullDecodeQueue()
                                     hiddenScrollX = (hiddenScrollX - dx * scrubSpeed).coerceIn(0f, maxHiddenScrollX())
                                     lastTouchX = x
                                     showScrubPreview(currentPos)
+                                    rootView.removeCallbacks(hideSpeedBadgeRunnable)
                                     tvScrubCounter.translationY = 0f
                                     tvScrubCounter.text = "${currentPos + 1} / ${items.size}"
                                     tvScrubCounter.visibility = View.VISIBLE
@@ -684,13 +791,39 @@ class ImageViewerActivity : AppCompatActivity() {
                                     cancel.recycle()
                                     applyHiddenScrollPosition()
                                     return true
+                                } else if (canSpeedSlideCandidate && absDy > touchSlopPx * 2f && absDy > absDx * 1.5f) {
+                                    speedSliding = true
+                                    gestureCandidate = false
+                                    canHiddenScrubCandidate = false
+                                    canSpeedSlideCandidate = false
+                                    recycleVelocityTracker()
+                                    speedSlideStartY = scrubDownY
+                                    speedSlideStartVal = scrubSpeed
+                                    rootView.removeCallbacks(hideSpeedBadgeRunnable)
+                                    tvScrubCounter.text = "速度 ${scrubSpeed}x"
+                                    tvScrubCounter.translationY = if (barsVisible) -bottomBar.height.toFloat() else 0f
+                                    tvScrubCounter.visibility = View.VISIBLE
+                                    applySpeedSlide(y)
+                                    // Cancel child touch sequence cleanly
+                                    val cancel = MotionEvent.obtain(ev).apply { this.action = MotionEvent.ACTION_CANCEL }
+                                    super.dispatchTouchEvent(cancel)
+                                    cancel.recycle()
+                                    return true
+                                } else if (absDx > touchSlopPx && absDx >= absDy) {
+                                    gestureCandidate = false
+                                    canHiddenScrubCandidate = false
+                                    canSpeedSlideCandidate = false
+                                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                                    recycleVelocityTracker()
                                 }
                             }
                         }
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    scrubCandidate = false
+                    gestureCandidate = false
+                    canHiddenScrubCandidate = false
+                    canSpeedSlideCandidate = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     recycleVelocityTracker()
                 }
@@ -763,24 +896,24 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        val wasScrubbing = hiddenFlinging || hiddenScrubbing
+        val wasScrubbing = hiddenFlinging || hiddenScrubbing || stripFlinging || stripDragging
         stopHiddenFling()
+        stopStripFling()
         recycleVelocityTracker()
         hiddenScrubbing = false
-        scrubCandidate = false
+        gestureCandidate = false
+        canHiddenScrubCandidate = false
+        canSpeedSlideCandidate = false
         consumeUntilUp = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         stripVelocityTracker?.recycle()
         stripVelocityTracker = null
         stripDragging = false
         stripPointerId = MotionEvent.INVALID_POINTER_ID
-        if (speedDragging) {
+        if (speedSliding) {
             Prefs.viewerScrubSpeed = scrubSpeed
         }
-        speedGestureCancelled = false
-        speedDragging = false
-        speedTapCandidate = false
-        speedPointerId = MotionEvent.INVALID_POINTER_ID
+        speedSliding = false
         if (::tvScrubCounter.isInitialized) {
             hideScrubCounter()
         }
@@ -792,7 +925,11 @@ class ImageViewerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::rootView.isInitialized) {
+            rootView.removeCallbacks(hideSpeedBadgeRunnable)
+        }
         stopHiddenFling()
+        stopStripFling()
         recycleVelocityTracker()
         stripVelocityTracker?.recycle()
         stripVelocityTracker = null
@@ -856,7 +993,7 @@ class ImageViewerActivity : AppCompatActivity() {
             if (scrubGeneration.get() != sGen) return@execute
             val bmp = midCache.get(fKey) ?: decodeMid(this, item)?.also { midCache.put(fKey, it) } ?: return@execute
             runOnUiThread {
-                if (scrubGeneration.get() == sGen && (draggingStrip || hiddenScrubbing)) {
+                if (scrubGeneration.get() == sGen && isScrubbing()) {
                     scrubPreview.tag = null
                     scrubPreview.setImageBitmap(bmp)
                 }
@@ -886,7 +1023,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 scrubPreview.setImageBitmap(cached)
                 adapter.notifyItemChanged(pos)
                 pager.post {
-                    if (scrubGeneration.get() == sGen && !draggingStrip && !hiddenScrubbing) {
+                    if (scrubGeneration.get() == sGen && !isScrubbing()) {
                         dismissScrubPreview()
                     }
                 }
@@ -900,12 +1037,12 @@ class ImageViewerActivity : AppCompatActivity() {
                             fullCache.put(fKey, it)
                         }
                         runOnUiThread {
-                            if (scrubGeneration.get() == sGen && !draggingStrip && !hiddenScrubbing && currentPos == pos) {
+                            if (scrubGeneration.get() == sGen && !isScrubbing() && currentPos == pos) {
                                 if (bmp != null) {
                                     scrubPreview.setImageBitmap(bmp)
                                     adapter.notifyItemChanged(pos)
                                     pager.post {
-                                        if (scrubGeneration.get() == sGen && !draggingStrip && !hiddenScrubbing) {
+                                        if (scrubGeneration.get() == sGen && !isScrubbing()) {
                                             dismissScrubPreview()
                                         }
                                     }
@@ -1142,16 +1279,16 @@ class ImageViewerActivity : AppCompatActivity() {
         if (!isSelecting()) {
             tvTitle.text = item.name
         }
-        tvCounter.text = "${currentPos + 1} / ${items.size}"
+        updateScrubCounterText()
         tvInfo.text = Util.formatSize(item.size)
-        if (draggingStrip || hiddenScrubbing) return
+        if (isScrubbing()) return
         val path = item.path
         if (path != null) {
             lifecycleScope.launch {
                 val info = withContext(Dispatchers.IO) { FmCore.imageInfo(path) }
                 val curItem = items.getOrNull(currentPos)
                 if (gen == infoGen.get() && curItem != null && keyFor(curItem) == expectedKey &&
-                    !draggingStrip && !hiddenScrubbing && info.isNotEmpty()
+                    !isScrubbing() && info.isNotEmpty()
                 ) {
                     val p = info.split('\u0001')
                     if (p.size >= 4) {
@@ -1251,7 +1388,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 if (fullCache.get(k) == null && inFlightFull.add(k)) {
                     viewerExec.execute {
                         try {
-                            if (gen != viewerGen.get() || draggingStrip || hiddenScrubbing) return@execute
+                            if (gen != viewerGen.get() || isScrubbing()) return@execute
                             if (fullCache.get(k) != null) return@execute
                             decodeItem(this, it)?.let { bmp -> fullCache.put(k, bmp) }
                         } finally {
@@ -1457,6 +1594,14 @@ class ImageViewerActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
                 onSingleTap = { toggleBars() }
+                onDoubleTapOverride = {
+                    if (!isZoomed() && !isSelecting() && scrubSpeed != 1) {
+                        resetScrubSpeedToOne()
+                        true
+                    } else {
+                        false
+                    }
+                }
             }
             return ViewerVH(ziv)
         }
@@ -1480,13 +1625,13 @@ class ImageViewerActivity : AppCompatActivity() {
             } else {
                 holder.img.setImageDrawable(null)
             }
-            if (draggingStrip || hiddenScrubbing) return
+            if (isScrubbing()) return
 
             val gen = viewerGen.get()
             inFlightFull.add(key)
             viewerExec.execute {
                 try {
-                    if (gen != viewerGen.get() || draggingStrip || hiddenScrubbing) return@execute
+                    if (gen != viewerGen.get() || isScrubbing()) return@execute
                     val bmp = fullCache.get(key) ?: decodeItem(this@ImageViewerActivity, item)?.also {
                         fullCache.put(key, it)
                     } ?: return@execute

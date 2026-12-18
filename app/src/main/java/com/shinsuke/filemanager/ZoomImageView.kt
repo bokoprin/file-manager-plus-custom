@@ -17,6 +17,7 @@ class ZoomImageView @JvmOverloads constructor(
 ) : AppCompatImageView(context, attrs, defStyleAttr) {
 
     var onSingleTap: (() -> Unit)? = null
+    var onDoubleTapOverride: (() -> Boolean)? = null
 
     private val mtx = Matrix()
     private val vals = FloatArray(9)
@@ -49,6 +50,7 @@ class ZoomImageView @JvmOverloads constructor(
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (onDoubleTapOverride?.invoke() == true) return true
             val target = if (curScale > 1.2f) 1f else 2.5f
             val applied = target / curScale
             curScale = target
