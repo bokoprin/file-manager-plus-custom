@@ -200,10 +200,70 @@ class ImageViewerActivity : AppCompatActivity() {
         btnScrubSpeed = findViewById(R.id.btnScrubSpeed)
         tvInfo = findViewById(R.id.tvInfo)
         updateScrubSpeedUi()
-        btnScrubSpeed.setOnClickListener {
-            scrubSpeed = if (scrubSpeed >= 5) 1 else scrubSpeed + 1
-            Prefs.viewerScrubSpeed = scrubSpeed
-            updateScrubSpeedUi()
+        val speedStepPx = (24f * dm.density).coerceAtLeast(1f)
+        var speedDragStartY = 0f
+        var speedDragStartVal = scrubSpeed
+        var speedDragging = false
+        btnScrubSpeed.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    speedDragStartY = ev.rawY
+                    speedDragStartVal = scrubSpeed
+                    speedDragging = false
+                    v.isPressed = true
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = speedDragStartY - ev.rawY
+                    if (!speedDragging && kotlin.math.abs(dy) > touchSlopPx) {
+                        speedDragging = true
+                        v.isPressed = false
+                        tvScrubCounter.text = "速度 ${scrubSpeed}x"
+                        tvScrubCounter.translationY = -bottomBar.height.toFloat()
+                        tvScrubCounter.visibility = View.VISIBLE
+                    }
+                    if (speedDragging) {
+                        val steps = (dy / speedStepPx).toInt()
+                        val next = (speedDragStartVal + steps).coerceIn(1, 5)
+                        if (next != scrubSpeed) {
+                            scrubSpeed = next
+                            Prefs.viewerScrubSpeed = scrubSpeed
+                            updateScrubSpeedUi()
+                            tvScrubCounter.text = "速度 ${scrubSpeed}x"
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    v.isPressed = false
+                    if (speedDragging) {
+                        speedDragging = false
+                        hideScrubCounter()
+                    } else {
+                        if (scrubSpeed != 1) {
+                            scrubSpeed = 1
+                            Prefs.viewerScrubSpeed = 1
+                            updateScrubSpeedUi()
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        v.performClick()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                    v.isPressed = false
+                    if (speedDragging) {
+                        speedDragging = false
+                        hideScrubCounter()
+                    }
+                    true
+                }
+                else -> false
+            }
         }
         pager = findViewById(R.id.pager)
         scrubPreview = findViewById(R.id.scrubPreview)
@@ -330,6 +390,11 @@ class ImageViewerActivity : AppCompatActivity() {
         btnScrubSpeed.setTextColor(if (scrubSpeed > 1) 0xFF80D8FF.toInt() else 0xFFFFFFFF.toInt())
     }
 
+    private fun hideScrubCounter() {
+        hideScrubCounter()
+        tvScrubCounter.translationY = 0f
+    }
+
     private fun maxHiddenScrollX(): Float = ((items.size - 1).coerceAtLeast(0)) * thumbSpanPx
 
     private fun recycleVelocityTracker() {
@@ -368,7 +433,7 @@ class ImageViewerActivity : AppCompatActivity() {
             }
             hiddenFlinging = false
             hiddenScrubbing = false
-            tvScrubCounter.visibility = View.GONE
+            hideScrubCounter()
             finishScrub()
         }
     }
@@ -423,7 +488,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 } else {
                     hiddenScrubbing = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
-                    tvScrubCounter.visibility = View.GONE
+                    hideScrubCounter()
                     finishScrub()
                     return super.dispatchTouchEvent(ev)
                 }
@@ -474,6 +539,7 @@ class ImageViewerActivity : AppCompatActivity() {
                                     hiddenScrollX = (currentPos * thumbSpanPx - dx * scrubSpeed).coerceIn(0f, maxHiddenScrollX())
                                     lastTouchX = x
                                     showScrubPreview(currentPos)
+                                    tvScrubCounter.translationY = 0f
                                     tvScrubCounter.text = "${currentPos + 1} / ${items.size}"
                                     tvScrubCounter.visibility = View.VISIBLE
                                     // Cancel child touch sequence cleanly
@@ -500,7 +566,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     hiddenScrubbing = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     recycleVelocityTracker()
-                    tvScrubCounter.visibility = View.GONE
+                    hideScrubCounter()
                     finishScrub()
                     return true
                 }
@@ -540,7 +606,7 @@ class ImageViewerActivity : AppCompatActivity() {
                         rootView.postOnAnimation(hiddenFlingRunnable)
                     } else {
                         hiddenScrubbing = false
-                        tvScrubCounter.visibility = View.GONE
+                        hideScrubCounter()
                         finishScrub()
                     }
                     return true
@@ -550,7 +616,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     recycleVelocityTracker()
                     hiddenScrubbing = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
-                    tvScrubCounter.visibility = View.GONE
+                    hideScrubCounter()
                     finishScrub()
                     return true
                 }
@@ -566,7 +632,7 @@ class ImageViewerActivity : AppCompatActivity() {
             recycleVelocityTracker()
             hiddenScrubbing = false
             activePointerId = MotionEvent.INVALID_POINTER_ID
-            tvScrubCounter.visibility = View.GONE
+            hideScrubCounter()
             finishScrub()
         }
     }
@@ -602,7 +668,7 @@ class ImageViewerActivity : AppCompatActivity() {
         scrubPreview.setTag(R.id.scrubPreview, null)
         scrubPreview.setImageDrawable(null)
         scrubPreview.visibility = View.GONE
-        tvScrubCounter.visibility = View.GONE
+        hideScrubCounter()
     }
 
     private fun showScrubPreview(pos: Int) {
