@@ -256,8 +256,8 @@ class GlMediaGridView @JvmOverloads constructor(
         const val MICRO_DIM = 64
         const val MICRO_LAYERS = 1536
         const val BATCH_MAX = 64
-        const val SYNC_BATCH_MAX = 256
-        const val MAX_UPLOADS_PER_FRAME = 256
+        const val SYNC_BATCH_MAX = 384
+        const val MAX_UPLOADS_PER_FRAME = 384
         const val UPLOAD_BUDGET_NS = 5_500_000L
         const val MAX_INSTANCES = 512
         const val FLOATS_PER_INSTANCE = 6
@@ -302,7 +302,7 @@ class GlMediaGridView @JvmOverloads constructor(
     private val tier1Layers = LayerPool(MICRO_LAYERS)
     private val uploadQueue = ConcurrentLinkedQueue<UploadJob>()
     private val freeJobs = ConcurrentLinkedQueue<UploadJob>().apply {
-        repeat(12) { add(UploadJob()) }
+        repeat(16) { add(UploadJob()) }
     }
 
     private val decodedSinceWake = AtomicInteger(0)
@@ -347,12 +347,12 @@ class GlMediaGridView @JvmOverloads constructor(
                 val epoch = glEpoch.get()
 
                 val padBefore = when {
-                    w.dir < 0 -> (span * 8).coerceAtLeast(48)
+                    w.dir < 0 -> (span * 12).coerceAtLeast(64)
                     w.dir > 0 -> (span * 2).coerceAtLeast(16)
                     else -> (span * 4).coerceAtLeast(32)
                 }
                 val padAfter = when {
-                    w.dir > 0 -> (span * 8).coerceAtLeast(48)
+                    w.dir > 0 -> (span * 12).coerceAtLeast(64)
                     w.dir < 0 -> (span * 2).coerceAtLeast(16)
                     else -> (span * 4).coerceAtLeast(32)
                 }
@@ -362,14 +362,17 @@ class GlMediaGridView @JvmOverloads constructor(
                 val visEnd = w.lastIdx.coerceIn(visStart, snapshot.size - 1)
 
                 needBuf.clear()
-                for (i in visStart..visEnd) {
-                    if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
-                    val item = snapshot[i] as? GridEntry.MediaItem ?: continue
-                    val h = ThumbEngine.thumbHash(mode, item.row)
-                    if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
-                        !tier1Layers.contains(h) && !tier1Layers.isPending(h)
-                    ) {
-                        needBuf.add(h)
+                val visibleCount = visEnd - visStart + 1
+                if (!w.highSpeed || visibleCount > SYNC_BATCH_MAX) {
+                    for (i in visStart..visEnd) {
+                        if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
+                        val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier0Layers.contains(h) && !tier0Layers.isPending(h) &&
+                            !tier1Layers.contains(h) && !tier1Layers.isPending(h)
+                        ) {
+                            needBuf.add(h)
+                        }
                     }
                 }
                 if (w.dir >= 0) {
@@ -435,7 +438,7 @@ class GlMediaGridView @JvmOverloads constructor(
                     if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY && attachGen.get() == myAttachGen) {
                         enqueueMmapBatches(MICRO_DIM, tier1Layers, needBuf, tmpLayers, epoch, w.seq)
                     }
-                    val budget = (64 - inFlightDecodes.size).coerceAtLeast(0)
+                    val budget = (128 - inFlightDecodes.size).coerceAtLeast(0)
                     if (budget > 0) {
                         for (i in visFrom..w.lastIdx.coerceAtMost(snapshot.size - 1)) {
                             if (w.gen != dataGen.get() || glState != GlState.READY || attachGen.get() != myAttachGen) break
@@ -469,7 +472,7 @@ class GlMediaGridView @JvmOverloads constructor(
                                 requestRenderOnce()
                             }
                             val nDone = decodedSinceWake.incrementAndGet()
-                            if (nDone >= 8 || inFlightDecodes.isEmpty()) {
+                            if (nDone >= 16 || inFlightDecodes.isEmpty()) {
                                 if (decodedSinceWake.getAndSet(0) > 0) {
                                     signalLoader()
                                 }
@@ -556,6 +559,14 @@ class GlMediaGridView @JvmOverloads constructor(
         private val syncTmpLayers = IntArray(SYNC_BATCH_MAX)
         private val syncBuf: ByteBuffer = ByteBuffer
             .allocateDirect(SYNC_BATCH_MAX * ULTRA_DIM * ULTRA_DIM * 2)
+            .order(ByteOrder.nativeOrder())
+        private val runBuf: ByteBuffer = ByteBuffer
+            .allocateDirect(
+                maxOf(
+                    SYNC_BATCH_MAX * ULTRA_DIM * ULTRA_DIM * 2,
+                    BATCH_MAX * MICRO_DIM * MICRO_DIM * 2
+                )
+            )
             .order(ByteOrder.nativeOrder())
         private val bgColor: Int = run {
             val tv = android.util.TypedValue()
@@ -787,6 +798,104 @@ class GlMediaGridView @JvmOverloads constructor(
             GLES30.glViewport(0, 0, viewW, viewH)
         }
 
+        private var lastUploadCount = 0
+
+        private fun uploadBatchedRuns(
+            tileDim: Int,
+            srcBuf: ByteBuffer,
+            hashes: LongArray,
+            layers: IntArray,
+            hitMask: ByteArray,
+            startIndex: Int,
+            count: Int,
+            pool: LayerPool,
+            maxUploads: Int,
+            deadlineNs: Long,
+            enforceDeadline: Boolean,
+            checkAlreadyInPool: Boolean,
+            initialUploaded: Int
+        ): Int {
+            val itemBytes = tileDim * tileDim * 2
+            var uploaded = initialUploaded
+            var i = startIndex
+            while (i < count) {
+                if (hitMask[i].toInt() == 0 || layers[i] < 0) {
+                    i++
+                    continue
+                }
+                if (checkAlreadyInPool && pool.contains(hashes[i])) {
+                    hitMask[i] = 0
+                    i++
+                    continue
+                }
+                if (enforceDeadline &&
+                    (uploaded >= maxUploads || (uploaded > 0 && System.nanoTime() >= deadlineNs))
+                ) {
+                    lastUploadCount = uploaded
+                    return i
+                }
+                val runStartIdx = i
+                val runStartLayer = layers[i]
+                var runLen = 1
+                var srcContiguous = true
+                var j = i + 1
+                while (j < count) {
+                    if (hitMask[j].toInt() == 0 || layers[j] < 0) {
+                        j++
+                        continue
+                    }
+                    if (checkAlreadyInPool && pool.contains(hashes[j])) {
+                        hitMask[j] = 0
+                        j++
+                        continue
+                    }
+                    if (layers[j] != runStartLayer + runLen) break
+                    if (enforceDeadline && uploaded + runLen >= maxUploads) break
+                    if (j != runStartIdx + runLen) srcContiguous = false
+                    runLen++
+                    j++
+                }
+                val uploadBuf: ByteBuffer
+                if (srcContiguous) {
+                    srcBuf.limit((runStartIdx + runLen) * itemBytes)
+                    srcBuf.position(runStartIdx * itemBytes)
+                    uploadBuf = srcBuf
+                } else {
+                    runBuf.clear()
+                    var packed = 0
+                    var k = runStartIdx
+                    while (k < j && packed < runLen) {
+                        if (hitMask[k].toInt() != 0 && layers[k] == runStartLayer + packed) {
+                            srcBuf.limit((k + 1) * itemBytes)
+                            srcBuf.position(k * itemBytes)
+                            runBuf.put(srcBuf)
+                            packed++
+                        }
+                        k++
+                    }
+                    runBuf.flip()
+                    uploadBuf = runBuf
+                }
+                GLES30.glTexSubImage3D(
+                    GLES30.GL_TEXTURE_2D_ARRAY,
+                    0,
+                    0,
+                    0,
+                    runStartLayer,
+                    tileDim,
+                    tileDim,
+                    runLen,
+                    GLES30.GL_RGB,
+                    GLES30.GL_UNSIGNED_SHORT_5_6_5,
+                    uploadBuf
+                )
+                uploaded += runLen
+                i = j
+            }
+            lastUploadCount = uploaded
+            return -1
+        }
+
         override fun onDrawFrame(gl: GL10?) {
             renderRequested.set(false)
             if (program == 0 || glState != GlState.READY) {
@@ -795,7 +904,7 @@ class GlMediaGridView @JvmOverloads constructor(
             }
             val perfOn = Log.isLoggable("FM_PERF", Log.DEBUG)
             val tStartNs = System.nanoTime()
-            val deadlineNs = tStartNs + UPLOAD_BUDGET_NS
+            val frameUploadDeadlineNs = tStartNs + UPLOAD_BUDGET_NS
             val curEpoch = glEpoch.get()
             var uploadedTiles = 0
             var syncUploaded = 0
@@ -809,7 +918,7 @@ class GlMediaGridView @JvmOverloads constructor(
             val firstRow = if (totalRows > 0) (sy / cs).toInt().coerceIn(0, totalRows - 1) else 0
             val lastRow = if (totalRows > 0) ((sy + viewH) / cs).toInt().coerceIn(firstRow, totalRows - 1) else -1
 
-            // 1. Synchronous fast-path: upload visible missing Ultra (32x32) tiles from mmap on this frame
+            // 1. Synchronous fast-path: upload all visible missing Ultra (32x32) tiles from mmap via batched runs
             if (cs > 0f && lastRow >= firstRow) {
                 var needSync = 0
                 var hasOverflow = false
@@ -836,35 +945,24 @@ class GlMediaGridView @JvmOverloads constructor(
                     if (hits > 0) {
                         val reserved = tier0Layers.reserveAndMarkPending(curEpoch, syncHashes, syncHitMask, needSync, syncLayers, syncTmpLayers)
                         if (reserved > 0) {
-                            val itemBytes = ULTRA_DIM * ULTRA_DIM * 2
                             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, texUltra)
-                            for (i in 0 until needSync) {
-                                if (syncHitMask[i].toInt() == 0 || syncLayers[i] < 0) continue
-                                if (syncUploaded >= MAX_UPLOADS_PER_FRAME ||
-                                    (syncUploaded > 0 && System.nanoTime() >= deadlineNs)
-                                ) {
-                                    for (j in i until needSync) syncHitMask[j] = 0
-                                    needMoreRender = true
-                                    break
-                                }
-                                syncBuf.limit((i + 1) * itemBytes)
-                                syncBuf.position(i * itemBytes)
-                                GLES30.glTexSubImage3D(
-                                    GLES30.GL_TEXTURE_2D_ARRAY,
-                                    0,
-                                    0,
-                                    0,
-                                    syncLayers[i],
-                                    ULTRA_DIM,
-                                    ULTRA_DIM,
-                                    1,
-                                    GLES30.GL_RGB,
-                                    GLES30.GL_UNSIGNED_SHORT_5_6_5,
-                                    syncBuf
-                                )
-                                syncUploaded++
-                                uploadedTiles++
-                            }
+                            uploadBatchedRuns(
+                                tileDim = ULTRA_DIM,
+                                srcBuf = syncBuf,
+                                hashes = syncHashes,
+                                layers = syncLayers,
+                                hitMask = syncHitMask,
+                                startIndex = 0,
+                                count = needSync,
+                                pool = tier0Layers,
+                                maxUploads = SYNC_BATCH_MAX,
+                                deadlineNs = Long.MAX_VALUE,
+                                enforceDeadline = false,
+                                checkAlreadyInPool = false,
+                                initialUploaded = 0
+                            )
+                            syncUploaded = lastUploadCount
+                            uploadedTiles = lastUploadCount
                             tier0Layers.commitHits(curEpoch, syncHashes, syncLayers, syncHitMask, 0, needSync)
                         }
                         syncBuf.clear()
@@ -875,6 +973,7 @@ class GlMediaGridView @JvmOverloads constructor(
             val tAfterSyncNs = if (perfOn) System.nanoTime() else 0L
 
             // 2. Drain background uploadQueue (drop stale jobs during fast scroll, honor frame budget)
+            val bgDeadlineNs = frameUploadDeadlineNs
             val curSeq = windowSeq.get()
             val isFast = highSpeed
             while (true) {
@@ -882,7 +981,7 @@ class GlMediaGridView @JvmOverloads constructor(
                 val peeked = curPending ?: uploadQueue.peek() ?: break
                 val isStale = peeked.epoch != curEpoch || (isFast && peeked.seq < curSeq - 1)
                 if (!isStale && (uploadedTiles >= MAX_UPLOADS_PER_FRAME ||
-                        (uploadedTiles > 0 && System.nanoTime() >= deadlineNs))
+                        System.nanoTime() >= bgDeadlineNs)
                 ) {
                     needMoreRender = true
                     break
@@ -897,43 +996,28 @@ class GlMediaGridView @JvmOverloads constructor(
                 val pool = if (isUltra) tier0Layers else tier1Layers
                 if (job.epoch == curEpoch && !(isFast && job.seq < curSeq - 1)) {
                     val texId = if (isUltra) texUltra else texMicro
-                    val itemBytes = job.tileDim * job.tileDim * 2
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, texId)
-                    var pausedAt = -1
-                    for (i in job.nextIndex until job.count) {
-                        if (job.hitMask[i].toInt() == 0 || job.layers[i] < 0) continue
-                        if (pool.contains(job.hashes[i])) {
-                            job.hitMask[i] = 0
-                            continue
-                        }
-                        if (uploadedTiles >= MAX_UPLOADS_PER_FRAME ||
-                            (uploadedTiles > 0 && System.nanoTime() >= deadlineNs)
-                        ) {
-                            pausedAt = i
-                            needMoreRender = true
-                            break
-                        }
-                        job.buf.limit((i + 1) * itemBytes)
-                        job.buf.position(i * itemBytes)
-                        GLES30.glTexSubImage3D(
-                            GLES30.GL_TEXTURE_2D_ARRAY,
-                            0,
-                            0,
-                            0,
-                            job.layers[i],
-                            job.tileDim,
-                            job.tileDim,
-                            1,
-                            GLES30.GL_RGB,
-                            GLES30.GL_UNSIGNED_SHORT_5_6_5,
-                            job.buf
-                        )
-                        uploadedTiles++
-                    }
+                    val pausedAt = uploadBatchedRuns(
+                        tileDim = job.tileDim,
+                        srcBuf = job.buf,
+                        hashes = job.hashes,
+                        layers = job.layers,
+                        hitMask = job.hitMask,
+                        startIndex = job.nextIndex,
+                        count = job.count,
+                        pool = pool,
+                        maxUploads = MAX_UPLOADS_PER_FRAME,
+                        deadlineNs = bgDeadlineNs,
+                        enforceDeadline = true,
+                        checkAlreadyInPool = true,
+                        initialUploaded = uploadedTiles
+                    )
+                    uploadedTiles = lastUploadCount
                     if (pausedAt >= 0) {
                         pool.commitHits(curEpoch, job.hashes, job.layers, job.hitMask, job.nextIndex, pausedAt)
                         job.nextIndex = pausedAt
                         pendingJob = job
+                        needMoreRender = true
                         break
                     } else {
                         pool.commitHits(curEpoch, job.hashes, job.layers, job.hitMask, job.nextIndex, job.count)

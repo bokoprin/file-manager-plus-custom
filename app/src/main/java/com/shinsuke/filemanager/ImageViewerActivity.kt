@@ -541,7 +541,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private val stripFlingRunnable = object : Runnable {
         override fun run() {
             if (!stripFlinging) return
-            if (isFinishing || isDestroyed || isSelecting() || isDeleting || items.size <= 1) {
+            if (isFinishing || isDestroyed || isDeleting || items.size <= 1) {
                 stopAndFinishStripFling()
                 return
             }
@@ -646,12 +646,28 @@ class ImageViewerActivity : AppCompatActivity() {
             }
         }
 
-        if (isSelecting() || items.size <= 1) {
+        if (items.size <= 1) {
             if (hiddenScrubbing || hiddenFlinging || stripFlinging || stripDragging || gestureCandidate || speedSliding) {
                 stopHiddenFling()
                 stopStripFling()
                 stripDragging = false
                 stripPointerId = MotionEvent.INVALID_POINTER_ID
+                recycleVelocityTracker()
+                hiddenScrubbing = false
+                gestureCandidate = false
+                canHiddenScrubCandidate = false
+                canSpeedSlideCandidate = false
+                speedSliding = false
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                hideScrubCounter()
+                finishScrub()
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
+        if (isSelecting()) {
+            if (hiddenScrubbing || hiddenFlinging || gestureCandidate || speedSliding) {
+                stopHiddenFling()
                 recycleVelocityTracker()
                 hiddenScrubbing = false
                 gestureCandidate = false
