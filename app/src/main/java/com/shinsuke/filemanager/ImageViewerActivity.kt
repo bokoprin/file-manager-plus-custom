@@ -1,15 +1,23 @@
 package com.shinsuke.filemanager
 
 import android.app.RecoverableSecurityException
+import android.app.WallpaperManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Log
 import android.util.LruCache
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -143,6 +151,7 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private var pendingDeleteKeys: Set<String> = emptySet()
     private var isDeleting = false
+    private var isSettingWallpaper = false
 
     private val viewerLifoQueue = object : LinkedBlockingDeque<Runnable>() {
         override fun offer(e: Runnable): Boolean = super.offerFirst(e)
@@ -425,6 +434,7 @@ class ImageViewerActivity : AppCompatActivity() {
             if (isSelecting()) clearSelection() else finish()
         }
         findViewById<View>(R.id.btnShare).setOnClickListener { shareCurrent() }
+        findViewById<View>(R.id.btnWallpaper).setOnClickListener { showWallpaperMenu() }
         findViewById<View>(R.id.btnOpenExternal).setOnClickListener { openExternalCurrent() }
         findViewById<View>(R.id.btnDelete).setOnClickListener { deleteCurrent() }
         findViewById<View>(R.id.btnSelCopy).setOnClickListener { copyOrMoveSelected(move = false) }
@@ -1327,6 +1337,151 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
+    private fun showWallpaperMenu() {
+        if (isSettingWallpaper) {
+            Util.toast(this, "壁紙を設定中です…")
+            return
+        }
+        val item = items.getOrNull(currentPos) ?: return
+        val cropNorm = (pager.findViewHolderForAdapterPosition(currentPos) as? ViewerVH)?.img?.getVisibleNormalizedRect()
+        val options = arrayOf(
+            getString(R.string.wallpaper_home),
+            getString(R.string.wallpaper_lock),
+            getString(R.string.wallpaper_both),
+            getString(R.string.wallpaper_system)
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.wallpaper_title)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> applyWallpaperDirect(item, WallpaperManager.FLAG_SYSTEM, cropNorm)
+                    1 -> applyWallpaperDirect(item, WallpaperManager.FLAG_LOCK, cropNorm)
+                    2 -> applyWallpaperDirect(item, WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK, cropNorm)
+                    3 -> openSystemWallpaperChooser(item)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun centerCropRect(base: Rect, targetAspect: Float, maxW: Int, maxH: Int): Rect {
+        val bw = base.width().coerceAtLeast(1)
+        val bh = base.height().coerceAtLeast(1)
+        val baseAspect = bw.toFloat() / bh.toFloat()
+        return if (baseAspect > targetAspect) {
+            val cropW = (bh * targetAspect).toInt().coerceIn(1, bw)
+            val x = (base.left + (bw - cropW) / 2).coerceIn(0, maxW - cropW)
+            Rect(x, base.top.coerceIn(0, maxH - 1), (x + cropW).coerceIn(1, maxW), base.bottom.coerceIn(1, maxH))
+        } else {
+            val cropH = (bw / targetAspect).toInt().coerceIn(1, bh)
+            val y = (base.top + (bh - cropH) / 2).coerceIn(0, maxH - cropH)
+            Rect(base.left.coerceIn(0, maxW - 1), y, base.right.coerceIn(1, maxW), (y + cropH).coerceIn(1, maxH))
+        }
+    }
+
+    private fun applyWallpaperDirect(item: ViewerItem, flags: Int, cropNorm: RectF?) {
+        if (isSettingWallpaper) return
+        isSettingWallpaper = true
+        val rawBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.maximumWindowMetrics.bounds
+            b.width() to b.height()
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+        val portW = minOf(rawBounds.first, rawBounds.second).coerceAtLeast(1)
+        val portH = maxOf(rawBounds.first, rawBounds.second).coerceAtLeast(1)
+        val maxSide = portH
+        val scale = if (maxSide > 3200) 3200f / maxSide else 1f
+        val screenW = (portW * scale).toInt().coerceAtLeast(1)
+        val screenH = (portH * scale).toInt().coerceAtLeast(1)
+        val decodeMaxDim = maxOf(screenW, screenH).coerceAtLeast(maxDim)
+        val appCtx = applicationContext
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val wm = WallpaperManager.getInstance(appCtx)
+                if (!wm.isWallpaperSupported || !wm.isSetWallpaperAllowed) {
+                    return@withContext false
+                }
+                var src: Bitmap? = decodeItem(appCtx, item, decodeMaxDim) ?: return@withContext false
+                var outBmp: Bitmap? = null
+                try {
+                    val s = src ?: return@withContext false
+                    val sw = s.width
+                    val sh = s.height
+                    if (sw <= 0 || sh <= 0) return@withContext false
+                    val targetAspect = screenW.toFloat() / screenH.toFloat()
+                    val baseRect = if (cropNorm != null) {
+                        val l = (cropNorm.left * sw).toInt().coerceIn(0, sw - 1)
+                        val t = (cropNorm.top * sh).toInt().coerceIn(0, sh - 1)
+                        val r = (cropNorm.right * sw).toInt().coerceIn(l + 1, sw)
+                        val b = (cropNorm.bottom * sh).toInt().coerceIn(t + 1, sh)
+                        Rect(l, t, r, b)
+                    } else {
+                        Rect(0, 0, sw, sh)
+                    }
+                    val srcRect = centerCropRect(baseRect, targetAspect, sw, sh)
+                    val target = Bitmap.createBitmap(screenW, screenH, Bitmap.Config.ARGB_8888)
+                    outBmp = target
+                    val canvas = Canvas(target)
+                    canvas.drawColor(Color.BLACK)
+                    val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                    canvas.drawBitmap(s, srcRect, Rect(0, 0, screenW, screenH), paint)
+                    s.recycle()
+                    src = null
+                    wm.setBitmap(target, null, true, flags) != 0
+                } catch (t: Throwable) {
+                    Log.w("ImageViewer", "applyWallpaperDirect failed", t)
+                    false
+                } finally {
+                    outBmp?.recycle()
+                    src?.recycle()
+                }
+            }
+            isSettingWallpaper = false
+            if (!isFinishing && !isDestroyed) {
+                Util.toast(
+                    this@ImageViewerActivity,
+                    getString(if (ok) R.string.wallpaper_set_success else R.string.wallpaper_set_failed)
+                )
+            }
+        }
+    }
+
+    private fun openSystemWallpaperChooser(item: ViewerItem) {
+        val uri = uriFor(item) ?: run {
+            Util.toast(this, getString(R.string.wallpaper_set_failed))
+            return
+        }
+        try {
+            val intent = WallpaperManager.getInstance(this).getCropAndSetWallpaperIntent(uri).apply {
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+            return
+        } catch (t: Throwable) {
+            Log.w("ImageViewer", "getCropAndSetWallpaperIntent failed", t)
+        }
+        try {
+            val rawMime = item.mime ?: Util.mimeFor(File(item.name))
+            val mime = if (rawMime.startsWith("image/")) rawMime else "image/*"
+            val fallback = Intent(Intent.ACTION_ATTACH_DATA).apply {
+                setDataAndType(uri, mime)
+                putExtra("mimeType", mime)
+                clipData = ClipData.newRawUri(null, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(fallback, getString(R.string.wallpaper_title)).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(chooser)
+        } catch (t: Throwable) {
+            Log.w("ImageViewer", "ACTION_ATTACH_DATA fallback failed", t)
+            Util.toast(this, getString(R.string.wallpaper_set_failed))
+        }
+    }
+
     private fun shareCurrent() {
         val item = items.getOrNull(currentPos) ?: return
         val uri = uriFor(item) ?: return
@@ -1534,13 +1689,12 @@ class ImageViewerActivity : AppCompatActivity() {
         ThumbEngine.prefetch(this, list, replaceQueue = true)
     }
 
-    private fun decodeItem(ctx: Context, item: ViewerItem): Bitmap? {
+    private fun decodeItem(ctx: Context, item: ViewerItem, targetMaxDim: Int = maxDim): Bitmap? {
         val path = item.path
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                val src = if (path != null) {
-                    val f = File(path)
-                    if (f.canRead()) ImageDecoder.createSource(f) else null
+                val src = if (path != null && File(path).canRead()) {
+                    ImageDecoder.createSource(File(path))
                 } else {
                     uriFor(item)?.let { ImageDecoder.createSource(ctx.contentResolver, it) }
                 }
@@ -1549,8 +1703,8 @@ class ImageViewerActivity : AppCompatActivity() {
                         decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                         val w = info.size.width
                         val h = info.size.height
-                        if (w > maxDim || h > maxDim) {
-                            val scale = minOf(maxDim.toFloat() / w, maxDim.toFloat() / h)
+                        if (w > targetMaxDim || h > targetMaxDim) {
+                            val scale = minOf(targetMaxDim.toFloat() / w, targetMaxDim.toFloat() / h)
                             decoder.setTargetSize(
                                 (w * scale).toInt().coerceAtLeast(1),
                                 (h * scale).toInt().coerceAtLeast(1)
@@ -1562,7 +1716,7 @@ class ImageViewerActivity : AppCompatActivity() {
             }
         }
         if (path != null && File(path).canRead()) {
-            val raw = FmCore.decodeImage(path, maxDim)
+            val raw = FmCore.decodeImage(path, targetMaxDim)
             if (raw != null && raw.size > 8) {
                 val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val w = bb.int
@@ -1577,7 +1731,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(path, opts)
                 var sample = 1
-                while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) {
+                while (opts.outWidth / sample > targetMaxDim || opts.outHeight / sample > targetMaxDim) {
                     sample *= 2
                 }
                 BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })?.let {
@@ -1591,7 +1745,7 @@ class ImageViewerActivity : AppCompatActivity() {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             var sample = 1
-            while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) {
+            while (opts.outWidth / sample > targetMaxDim || opts.outHeight / sample > targetMaxDim) {
                 sample *= 2
             }
             ctx.contentResolver.openInputStream(uri)?.use {

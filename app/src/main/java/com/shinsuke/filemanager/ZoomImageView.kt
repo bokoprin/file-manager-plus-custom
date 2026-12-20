@@ -3,6 +3,7 @@ package com.shinsuke.filemanager
 import android.content.Context
 import android.graphics.Matrix
 import android.graphics.PointF
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.util.AttributeSet
 import android.view.GestureDetector
@@ -81,6 +82,27 @@ class ZoomImageView @JvmOverloads constructor(
     }
 
     fun isZoomed(): Boolean = curScale > 1.02f
+
+    fun getVisibleNormalizedRect(): RectF? {
+        if (!isZoomed()) return null
+        val d = drawable ?: return null
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        val dw = d.intrinsicWidth.toFloat()
+        val dh = d.intrinsicHeight.toFloat()
+        if (vw <= 0f || vh <= 0f || dw <= 0f || dh <= 0f) return null
+
+        val inv = Matrix()
+        if (!mtx.invert(inv)) return null
+        val rect = RectF(0f, 0f, vw, vh)
+        inv.mapRect(rect)
+        val left = (rect.left / dw).coerceIn(0f, 1f)
+        val top = (rect.top / dh).coerceIn(0f, 1f)
+        val right = (rect.right / dw).coerceIn(0f, 1f)
+        val bottom = (rect.bottom / dh).coerceIn(0f, 1f)
+        if (right - left <= 0.01f || bottom - top <= 0.01f) return null
+        return RectF(left, top, right, bottom)
+    }
 
     private fun fitImage() {
         val d = drawable ?: return
