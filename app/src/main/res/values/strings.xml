@@ -74,4 +74,9 @@
     <string name="wallpaper_system">システム壁紙画面で設定…</string>
     <string name="wallpaper_set_success">壁紙を設定しました</string>
     <string name="wallpaper_set_failed">壁紙の設定に失敗しました</string>
+    <string name="wallpaper_mode_label">表示・余白</string>
+    <string name="wallpaper_mode_auto">自動</string>
+    <string name="wallpaper_mode_black">黒</string>
+    <string name="wallpaper_mode_white">白</string>
+    <string name="wallpaper_mode_crop">全画面</string>
 </resources>

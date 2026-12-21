@@ -24,8 +24,8 @@ android {
         applicationId = "com.shinsuke.filemanager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 29
-        versionName = "4.1"
+        versionCode = 30
+        versionName = "4.2"
     }
 
     val ksPath = signingProp("storeFile", "FM_KEYSTORE_FILE")

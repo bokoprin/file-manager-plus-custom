@@ -71,6 +71,11 @@ object Prefs {
         get() = sp.getInt("viewer_scrub_speed", 1).coerceIn(1, 5)
         set(v) { sp.edit().putInt("viewer_scrub_speed", v.coerceIn(1, 5)).apply() }
 
+    /** 0: fit-center auto (white/black), 1: fit-center black, 2: fit-center white, 3: center-crop */
+    var wallpaperBgMode: Int
+        get() = sp.getInt("wallpaper_bg_mode", 0).coerceIn(0, 3)
+        set(v) { sp.edit().putInt("wallpaper_bg_mode", v.coerceIn(0, 3)).apply() }
+
     fun favorites(ctx: Context): MutableSet<String> =
         HashSet(ctx.getSharedPreferences(F, Context.MODE_PRIVATE).getStringSet("favs", emptySet()) ?: emptySet())
 

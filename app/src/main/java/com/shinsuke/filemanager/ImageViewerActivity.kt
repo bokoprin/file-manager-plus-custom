@@ -152,6 +152,7 @@ class ImageViewerActivity : AppCompatActivity() {
     private var pendingDeleteKeys: Set<String> = emptySet()
     private var isDeleting = false
     private var isSettingWallpaper = false
+    private var wallpaperDialog: AlertDialog? = null
 
     private val viewerLifoQueue = object : LinkedBlockingDeque<Runnable>() {
         override fun offer(e: Runnable): Boolean = super.offerFirst(e)
@@ -950,6 +951,8 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        wallpaperDialog?.dismiss()
+        wallpaperDialog = null
         super.onDestroy()
         if (::rootView.isInitialized) {
             rootView.removeCallbacks(hideSpeedBadgeRunnable)
@@ -1337,31 +1340,198 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveThemeColor(ctx: Context, attr: Int, fallbackRes: Int): Int {
+        val tv = android.util.TypedValue()
+        return if (ctx.theme.resolveAttribute(attr, tv, true)) {
+            if (tv.resourceId != 0) androidx.core.content.ContextCompat.getColor(ctx, tv.resourceId) else tv.data
+        } else {
+            androidx.core.content.ContextCompat.getColor(ctx, fallbackRes)
+        }
+    }
+
     private fun showWallpaperMenu() {
+        if (isFinishing || isDestroyed) return
         if (isSettingWallpaper) {
             Util.toast(this, "壁紙を設定中です…")
             return
         }
         val item = items.getOrNull(currentPos) ?: return
         val cropNorm = (pager.findViewHolderForAdapterPosition(currentPos) as? ViewerVH)?.img?.getVisibleNormalizedRect()
-        val options = arrayOf(
-            getString(R.string.wallpaper_home),
-            getString(R.string.wallpaper_lock),
-            getString(R.string.wallpaper_both),
-            getString(R.string.wallpaper_system)
+        val builder = AlertDialog.Builder(this)
+        val dialogCtx = builder.context
+        val d = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * d).toInt()
+
+        val primaryColor = resolveThemeColor(dialogCtx, android.R.attr.textColorPrimary, R.color.text_main)
+        val secondaryColor = resolveThemeColor(dialogCtx, android.R.attr.textColorSecondary, R.color.text_sub)
+        val accentColor = 0xFF1976D2.toInt()
+        val chipUnselectedBg = 0x22888888
+        var selectedMode = Prefs.wallpaperBgMode
+
+        val root = android.widget.LinearLayout(dialogCtx).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+
+        val modeLabel = TextView(dialogCtx).apply {
+            text = getString(R.string.wallpaper_mode_label)
+            textSize = 12f
+            setTextColor(secondaryColor)
+            setPadding(0, 0, 0, dp(8))
+        }
+        root.addView(modeLabel)
+
+        val chipRow = android.widget.LinearLayout(dialogCtx).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val modeLabels = listOf(
+            R.string.wallpaper_mode_auto,
+            R.string.wallpaper_mode_black,
+            R.string.wallpaper_mode_white,
+            R.string.wallpaper_mode_crop
         )
-        AlertDialog.Builder(this)
-            .setTitle(R.string.wallpaper_title)
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> applyWallpaperDirect(item, WallpaperManager.FLAG_SYSTEM, cropNorm)
-                    1 -> applyWallpaperDirect(item, WallpaperManager.FLAG_LOCK, cropNorm)
-                    2 -> applyWallpaperDirect(item, WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK, cropNorm)
-                    3 -> openSystemWallpaperChooser(item)
+        val chipViews = ArrayList<TextView>(modeLabels.size)
+        fun refreshChips() {
+            for (i in chipViews.indices) {
+                val active = i == selectedMode
+                val bg = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    setColor(if (active) accentColor else chipUnselectedBg)
+                }
+                chipViews[i].background = bg
+                chipViews[i].isSelected = active
+                chipViews[i].setTextColor(if (active) Color.WHITE else primaryColor)
+            }
+        }
+        for (i in modeLabels.indices) {
+            val chip = TextView(dialogCtx).apply {
+                text = getString(modeLabels[i])
+                textSize = 13f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                gravity = android.view.Gravity.CENTER
+                minHeight = dp(44)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                layoutParams = android.widget.LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (i > 0) marginStart = dp(6)
+                }
+                setOnClickListener {
+                    selectedMode = i
+                    refreshChips()
                 }
             }
+            chipViews.add(chip)
+            chipRow.addView(chip)
+        }
+        refreshChips()
+        root.addView(chipRow)
+
+        fun makeDivider(topDp: Int, bottomDp: Int): View = View(dialogCtx).apply {
+            setBackgroundColor(0x33888888)
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                1
+            ).apply {
+                topMargin = dp(topDp)
+                bottomMargin = dp(bottomDp)
+            }
+        }
+        root.addView(makeDivider(14, 4))
+
+        val options = listOf(
+            R.string.wallpaper_home to {
+                Prefs.wallpaperBgMode = selectedMode
+                applyWallpaperDirect(item, WallpaperManager.FLAG_SYSTEM, cropNorm, selectedMode)
+            },
+            R.string.wallpaper_lock to {
+                Prefs.wallpaperBgMode = selectedMode
+                applyWallpaperDirect(item, WallpaperManager.FLAG_LOCK, cropNorm, selectedMode)
+            },
+            R.string.wallpaper_both to {
+                Prefs.wallpaperBgMode = selectedMode
+                applyWallpaperDirect(item, WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK, cropNorm, selectedMode)
+            },
+            R.string.wallpaper_system to { openSystemWallpaperChooser(item) }
+        )
+
+        var dlg: AlertDialog? = null
+        val selectableAttr = android.util.TypedValue()
+        dialogCtx.theme.resolveAttribute(android.R.attr.selectableItemBackground, selectableAttr, true)
+        for ((idx, pair) in options.withIndex()) {
+            val (resId, action) = pair
+            if (idx == 3) {
+                root.addView(makeDivider(4, 4))
+            }
+            val row = TextView(dialogCtx).apply {
+                text = getString(resId)
+                textSize = 16f
+                setTextColor(primaryColor)
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                minHeight = dp(48)
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                if (selectableAttr.resourceId != 0) {
+                    setBackgroundResource(selectableAttr.resourceId)
+                }
+                setOnClickListener {
+                    dlg?.dismiss()
+                    action()
+                }
+            }
+            root.addView(row)
+        }
+
+        wallpaperDialog?.dismiss()
+        dlg = builder
+            .setTitle(R.string.wallpaper_title)
+            .setView(root)
             .setNegativeButton(R.string.cancel, null)
-            .show()
+            .setOnDismissListener {
+                if (wallpaperDialog === dlg) {
+                    wallpaperDialog = null
+                }
+            }
+            .create()
+        wallpaperDialog = dlg
+        dlg.show()
+    }
+
+    private fun detectAutoBgColor(bmp: Bitmap, rect: Rect): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == Bitmap.Config.HARDWARE) {
+            return Color.BLACK
+        }
+        val sw = bmp.width
+        val sh = bmp.height
+        if (sw <= 0 || sh <= 0) return Color.BLACK
+        val l = rect.left.coerceIn(0, sw - 1)
+        val t = rect.top.coerceIn(0, sh - 1)
+        val r = (rect.right - 1).coerceIn(l, sw - 1)
+        val b = (rect.bottom - 1).coerceIn(t, sh - 1)
+        val w = r - l
+        val h = b - t
+        val xs = intArrayOf(l, l + w / 4, l + w / 2, l + (w * 3) / 4)
+        val ys = intArrayOf(t, t + h / 4, t + h / 2, t + (h * 3) / 4)
+
+        var lumSum = 0.0
+        var count = 0
+        for (i in 0..3) {
+            val sx = xs[i]
+            val sy = ys[i]
+            val samples = when (i) {
+                0 -> intArrayOf(bmp.getPixel(l, t), bmp.getPixel(r, t), bmp.getPixel(l, b), bmp.getPixel(r, b))
+                else -> intArrayOf(bmp.getPixel(sx, t), bmp.getPixel(sx, b), bmp.getPixel(l, sy), bmp.getPixel(r, sy))
+            }
+            for (c in samples) {
+                if (Color.alpha(c) < 128) continue
+                val lum = 0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)
+                lumSum += lum
+                count++
+            }
+        }
+        return if (count > 0 && (lumSum / count) >= 180.0) Color.WHITE else Color.BLACK
     }
 
     private fun centerCropRect(base: Rect, targetAspect: Float, maxW: Int, maxH: Int): Rect {
@@ -1379,7 +1549,7 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyWallpaperDirect(item: ViewerItem, flags: Int, cropNorm: RectF?) {
+    private fun applyWallpaperDirect(item: ViewerItem, flags: Int, cropNorm: RectF?, bgMode: Int) {
         if (isSettingWallpaper) return
         isSettingWallpaper = true
         val rawBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1410,7 +1580,6 @@ class ImageViewerActivity : AppCompatActivity() {
                     val sw = s.width
                     val sh = s.height
                     if (sw <= 0 || sh <= 0) return@withContext false
-                    val targetAspect = screenW.toFloat() / screenH.toFloat()
                     val baseRect = if (cropNorm != null) {
                         val l = (cropNorm.left * sw).toInt().coerceIn(0, sw - 1)
                         val t = (cropNorm.top * sh).toInt().coerceIn(0, sh - 1)
@@ -1420,13 +1589,31 @@ class ImageViewerActivity : AppCompatActivity() {
                     } else {
                         Rect(0, 0, sw, sh)
                     }
-                    val srcRect = centerCropRect(baseRect, targetAspect, sw, sh)
                     val target = Bitmap.createBitmap(screenW, screenH, Bitmap.Config.ARGB_8888)
                     outBmp = target
                     val canvas = Canvas(target)
-                    canvas.drawColor(Color.BLACK)
                     val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-                    canvas.drawBitmap(s, srcRect, Rect(0, 0, screenW, screenH), paint)
+                    if (bgMode == 3) {
+                        val targetAspect = screenW.toFloat() / screenH.toFloat()
+                        val srcRect = centerCropRect(baseRect, targetAspect, sw, sh)
+                        canvas.drawColor(Color.BLACK)
+                        canvas.drawBitmap(s, srcRect, Rect(0, 0, screenW, screenH), paint)
+                    } else {
+                        val bgColor = when (bgMode) {
+                            1 -> Color.BLACK
+                            2 -> Color.WHITE
+                            else -> detectAutoBgColor(s, baseRect)
+                        }
+                        canvas.drawColor(bgColor)
+                        val bw = baseRect.width().coerceAtLeast(1)
+                        val bh = baseRect.height().coerceAtLeast(1)
+                        val fitScale = minOf(screenW.toFloat() / bw.toFloat(), screenH.toFloat() / bh.toFloat())
+                        val dstW = kotlin.math.round(bw * fitScale).toInt().coerceIn(1, screenW)
+                        val dstH = kotlin.math.round(bh * fitScale).toInt().coerceIn(1, screenH)
+                        val dstL = (screenW - dstW) / 2
+                        val dstT = (screenH - dstH) / 2
+                        canvas.drawBitmap(s, baseRect, Rect(dstL, dstT, dstL + dstW, dstT + dstH), paint)
+                    }
                     s.recycle()
                     src = null
                     wm.setBitmap(target, null, true, flags) != 0
