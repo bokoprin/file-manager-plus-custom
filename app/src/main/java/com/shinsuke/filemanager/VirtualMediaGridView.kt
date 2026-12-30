@@ -60,8 +60,11 @@ class VirtualMediaGridView @JvmOverloads constructor(
         private val directBuf: java.nio.ByteBuffer = java.nio.ByteBuffer
             .allocateDirect(slotsPerPage * tileDim * tileDim * 2)
             .order(java.nio.ByteOrder.nativeOrder())
-        private val rowBytesBuf = ShortArray(tileDim)
-        private val pagePixelsBuf = ShortArray(pageDim * pageDim)
+        // M-04: ページ全体の往復コピー（4〜16MiB）を避け、ヒットした矩形タイルのみ描画する
+        private val tileScratchBmp: Bitmap = Bitmap.createBitmap(tileDim, tileDim, Bitmap.Config.RGB_565)
+        private val tileScratchBytes = ByteArray(tileDim * tileDim * 2)
+        private val tileScratchWrap: java.nio.ByteBuffer = java.nio.ByteBuffer.wrap(tileScratchBytes)
+        private val pageCanvases = arrayOfNulls<Canvas>(maxPages)
 
         @Synchronized
         fun clear() {
@@ -70,6 +73,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
             cursor = 0
             for (i in pages.indices) {
                 synchronized(pageLocks[i]) {
+                    pageCanvases[i] = null
                     pages[i]?.let { if (!it.isRecycled) it.recycle() }
                     pages[i] = null
                 }
@@ -144,22 +148,23 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     val tileBytes = tileDim * tileDim * 2
                     synchronized(pageLocks[pageIdx]) {
                         var bmp = pages[pageIdx]
-                        if (bmp == null || bmp.isRecycled) {
+                        var pageCanvas = pageCanvases[pageIdx]
+                        if (bmp == null || bmp.isRecycled || pageCanvas == null) {
                             bmp = Bitmap.createBitmap(pageDim, pageDim, Bitmap.Config.RGB_565)
+                            pageCanvas = Canvas(bmp)
                             pages[pageIdx] = bmp
+                            pageCanvases[pageIdx] = pageCanvas
                         }
-                        bmp.copyPixelsToBuffer(java.nio.ShortBuffer.wrap(pagePixelsBuf))
-                        val sb = directBuf.asShortBuffer()
                         for (i in 0 until count) {
                             if (hitMask[i].toInt() == 0) continue
                             val slotInPage = batchSlots[i]
                             val sx = (slotInPage % cols) * tileDim
                             val sy = (slotInPage / cols) * tileDim
-                            sb.position(i * tileDim * tileDim)
-                            for (ry in 0 until tileDim) {
-                                sb.get(rowBytesBuf, 0, tileDim)
-                                System.arraycopy(rowBytesBuf, 0, pagePixelsBuf, (sy + ry) * pageDim + sx, tileDim)
-                            }
+                            directBuf.position(i * tileBytes)
+                            directBuf.get(tileScratchBytes, 0, tileBytes)
+                            tileScratchWrap.clear()
+                            tileScratchBmp.copyPixelsFromBuffer(tileScratchWrap)
+                            pageCanvas.drawBitmap(tileScratchBmp, sx.toFloat(), sy.toFloat(), null)
                             val absSlot = pageBase + slotInPage
                             val oldHash = slotToHash[absSlot]
                             if (oldHash != 0L) {
@@ -169,7 +174,6 @@ class VirtualMediaGridView @JvmOverloads constructor(
                             slotToHash[absSlot] = h
                             hashToLoc[h] = (pageIdx shl 8) or slotInPage
                         }
-                        bmp.copyPixelsFromBuffer(java.nio.ShortBuffer.wrap(pagePixelsBuf))
                         hCnt
                     }
                 } else {
@@ -389,12 +393,15 @@ class VirtualMediaGridView @JvmOverloads constructor(
                         val token = Any()
                         if (inFlightDecodes.putIfAbsent(h, token) != null) continue
                         val genAtReq = w.gen
-                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok, discarded ->
+                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { saveFlags, fallbackBmp, discarded ->
                             if (!inFlightDecodes.remove(h, token)) return@decodeAndCacheForAtlas
-                            if (!discarded && !ok && !highSpeed && dataGen.get() == genAtReq) {
+                            if (!discarded && (saveFlags and ThumbEngine.SAVE_MICRO_OK) == 0 && !highSpeed && dataGen.get() == genAtReq) {
+                                // H-04: Micro 保存失敗（Ultra のみ成功や両方失敗）は失敗集合に入れて無限再デコードを防止
                                 failedHashes.add(h)
                             }
-                            if (ok) postInvalidateOnAnimation()
+                            if (saveFlags != 0 || fallbackBmp != null) {
+                                postInvalidateOnAnimation()
+                            }
                             signalLoader()
                         }
                     }
@@ -413,12 +420,14 @@ class VirtualMediaGridView @JvmOverloads constructor(
                         }
                         if (hiItems.isNotEmpty()) {
                             val genAtReq = w.gen
-                            ThumbEngine.prefetch(appCtx, hiItems) { key, ok ->
+                            ThumbEngine.prefetch(appCtx, hiItems) { key, status ->
                                 if (dataGen.get() != genAtReq) return@prefetch
-                                if (!ok) {
-                                    hiFailedKeys.add(key)
-                                } else if (hiRefreshPending.compareAndSet(false, true)) {
-                                    postOnAnimation(hiRefreshRunnable)
+                                when (status) {
+                                    ThumbEngine.PREFETCH_FAILED -> hiFailedKeys.add(key)
+                                    ThumbEngine.PREFETCH_OK -> if (hiRefreshPending.compareAndSet(false, true)) {
+                                        postOnAnimation(hiRefreshRunnable)
+                                    }
+                                    // M-05: PREFETCH_DISCARDED（高速スクロール等によるキャンセル）は失敗扱いにしない
                                 }
                             }
                         }

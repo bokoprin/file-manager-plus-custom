@@ -303,6 +303,9 @@ object ThumbEngine {
 
     const val SAVE_ULTRA_OK = 1
     const val SAVE_MICRO_OK = 2
+    const val PREFETCH_OK = 1
+    const val PREFETCH_FAILED = 0
+    const val PREFETCH_DISCARDED = -1
 
     private fun saveUltraAndMicroFlags(hash: Long, src: Bitmap): Int {
         if (src.isRecycled || src.width <= 0 || src.height <= 0) return 0
@@ -354,7 +357,7 @@ object ThumbEngine {
         mode: Int,
         row: MediaRow,
         allowDuringFastScroll: Boolean = false,
-        onDone: (ok: Boolean, discarded: Boolean) -> Unit
+        onDone: (saveFlags: Int, fallbackBmp: Bitmap?, discarded: Boolean) -> Unit
     ) {
         val id = thumbIdentity(mode, row)
         val key = id.key
@@ -367,28 +370,42 @@ object ThumbEngine {
             override fun onDiscard() {
                 if (!doneCalled) {
                     doneCalled = true
-                    onDone(false, true)
+                    onDone(0, null, true)
+                }
+            }
+
+            private fun handleDecoded(src: Bitmap): Pair<Int, Bitmap?> {
+                val flags = saveUltraAndMicroFlags(hash, src)
+                return if (flags == 0) {
+                    // H-05: 両方の永続化に失敗しても RAM に残し、呼び出し元（GL等）へ直接供給する
+                    l1Cache.put(l1Key(key, MICRO_DIM), src)
+                    0 to src
+                } else {
+                    src.recycle()
+                    flags to null
                 }
             }
 
             override fun run() {
-                var ok = false
+                var saveFlags = 0
+                var fallbackBmp: Bitmap? = null
                 try {
                     if (fastScrolling && !allowDuringFastScroll) {
                         doneCalled = true
-                        onDone(false, true)
+                        onDone(0, null, true)
                         return
                     }
                     if ((FmCore.thumbCacheFlags(hash) and 3) == 3) {
-                        ok = true
+                        saveFlags = SAVE_ULTRA_OK or SAVE_MICRO_OK
                         return
                     }
                     val packBytes = FmCore.thumbGet(key)
                     if (packBytes != null && packBytes.isNotEmpty()) {
                         val bmp = decodePackBytes(packBytes, MICRO_DIM)
                         if (bmp != null) {
-                            // P2: 片方成功（SAVE_ULTRA_OK or SAVE_MICRO_OK）でも失敗扱いにしない
-                            ok = saveUltraAndMicroFlags(hash, bmp) != 0
+                            val res = handleDecoded(bmp)
+                            saveFlags = res.first
+                            fallbackBmp = res.second
                             return
                         }
                     }
@@ -403,27 +420,24 @@ object ThumbEngine {
                             exifMissStreak.set(0)
                             exifProbeCounter.set(0)
                             val oriented = applyExifIfNeeded(row.path, decoded)
-                            ok = saveUltraAndMicroFlags(hash, oriented) != 0
+                            val res = handleDecoded(oriented)
+                            saveFlags = res.first
+                            fallbackBmp = res.second
                             return
                         }
                         exifMissStreak.updateAndGet { minOf(it + 1, 12) }
                     }
                     val bmp = decodeDirect(appCtx, mode, uri, row.path, MICRO_DIM)
                     if (bmp != null) {
-                        val saveFlags = saveUltraAndMicroFlags(hash, bmp)
-                        ok = saveFlags != 0
-                        // ディスク満杯等で両方書込不可でも、RAMキャッシュには残して表示を継続する
-                        if (saveFlags == 0) {
-                            l1Cache.put(l1Key(key, MICRO_DIM), bmp)
-                        } else {
-                            bmp.recycle()
-                        }
+                        val res = handleDecoded(bmp)
+                        saveFlags = res.first
+                        fallbackBmp = res.second
                     }
                 } catch (_: Throwable) {
                 } finally {
                     if (!doneCalled) {
                         doneCalled = true
-                        onDone(ok, false)
+                        onDone(saveFlags, fallbackBmp, false)
                     }
                 }
             }
@@ -457,7 +471,7 @@ object ThumbEngine {
         ctx: Context,
         items: List<ThumbPrefetchItem>,
         replaceQueue: Boolean = false,
-        onItemDone: ((key: String, ok: Boolean) -> Unit)? = null
+        onItemDone: ((key: String, status: Int) -> Unit)? = null
     ) {
         if (fastScrolling || items.isEmpty()) return
         if (replaceQueue) {
@@ -474,13 +488,22 @@ object ThumbEngine {
             if (prefetchQueue.size >= MAX_PREFETCH_QUEUE) break
             if (!prefetchInFlight.add(mk)) continue
             prefetchExec.execute {
-                var ok = false
+                var status = PREFETCH_DISCARDED
                 try {
-                    if (fastScrolling || gen != generation.get() || pGen != prefetchGen.get()) return@execute
-                    ok = decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path, it.targetSize) != null
+                    if (fastScrolling || gen != generation.get() || pGen != prefetchGen.get()) {
+                        status = PREFETCH_DISCARDED
+                        return@execute
+                    }
+                    status = if (decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path, it.targetSize) != null) {
+                        PREFETCH_OK
+                    } else {
+                        PREFETCH_FAILED
+                    }
+                } catch (_: Throwable) {
+                    status = PREFETCH_FAILED
                 } finally {
                     prefetchInFlight.remove(mk)
-                    onItemDone?.invoke(it.key, ok)
+                    onItemDone?.invoke(it.key, status)
                 }
             }
         }
@@ -780,25 +803,40 @@ object ThumbEngine {
         }
     }
 
+    private fun applyExifOrientation(ori: Int, bmp: Bitmap): Bitmap {
+        val m = Matrix()
+        when (ori) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { m.setRotate(90f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { m.setRotate(270f); m.postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(270f)
+            else -> return bmp
+        }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated !== bmp) bmp.recycle()
+        return rotated
+    }
+
     internal fun applyExifIfNeeded(path: String, bmp: Bitmap): Bitmap {
         if (!mayHaveExif(path)) return bmp
         return try {
             val exif = ExifInterface(path)
             val ori = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            val m = Matrix()
-            when (ori) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.setScale(-1f, 1f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> m.setRotate(180f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.setScale(1f, -1f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> { m.setRotate(90f); m.postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_90 -> m.setRotate(90f)
-                ExifInterface.ORIENTATION_TRANSVERSE -> { m.setRotate(270f); m.postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_270 -> m.setRotate(270f)
-                else -> return bmp
-            }
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            if (rotated !== bmp) bmp.recycle()
-            rotated
+            applyExifOrientation(ori, bmp)
+        } catch (_: Throwable) {
+            bmp
+        }
+    }
+
+    internal fun applyExifFromUri(ctx: Context, uri: Uri, bmp: Bitmap): Bitmap {
+        return try {
+            val ori = ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } ?: ExifInterface.ORIENTATION_NORMAL
+            applyExifOrientation(ori, bmp)
         } catch (_: Throwable) {
             bmp
         }

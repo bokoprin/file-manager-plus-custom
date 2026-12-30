@@ -1,7 +1,10 @@
 package com.shinsuke.filemanager
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Rect
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.AttributeSet
@@ -257,7 +260,7 @@ class GlMediaGridView @JvmOverloads constructor(
         const val MICRO_LAYERS = 1536
         const val BATCH_MAX = 64
         const val SYNC_BATCH_MAX = 384
-        const val SYNC_CHUNK = 64
+        const val SYNC_CHUNK = 16
         const val MAX_UPLOADS_PER_FRAME = 384
         const val UPLOAD_BUDGET_NS = 5_500_000L
         const val MAX_INSTANCES = 512
@@ -288,6 +291,7 @@ class GlMediaGridView @JvmOverloads constructor(
     @Volatile private var isTouching = false
     @Volatile private var isExternalFast = false
     private val jobsExhausted = AtomicBoolean(false)
+    private val syncMissGeneration = AtomicInteger(0)
     private val fastBakeInFlight = AtomicBoolean(false)
     @Volatile private var frameBudgetNs = UPLOAD_BUDGET_NS
     private var isPinching = false
@@ -446,11 +450,16 @@ class GlMediaGridView @JvmOverloads constructor(
                             val row = targetRow
                             val h = ThumbEngine.thumbHash(mode, row)
                             val genAtReq = w.gen
-                            ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row, allowDuringFastScroll = true) { ok, discarded ->
+                            ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row, allowDuringFastScroll = true) { saveFlags, fallbackBmp, discarded ->
                                 fastBakeInFlight.set(false)
                                 if (attachGen.get() != myAttachGen || dataGen.get() != genAtReq) return@decodeAndCacheForAtlas
-                                if (!discarded && !ok) failedHashes.add(h)
-                                if (ok) {
+                                if (!discarded && (saveFlags and ThumbEngine.SAVE_ULTRA_OK) == 0) {
+                                    failedHashes.add(h)
+                                }
+                                if (fallbackBmp != null) {
+                                    enqueueRamFallbackUpload(h, fallbackBmp, epoch, w.seq)
+                                } else if ((saveFlags and ThumbEngine.SAVE_ULTRA_OK) != 0) {
+                                    syncMissGeneration.incrementAndGet()
                                     requestRenderOnce()
                                     signalLoader()
                                 }
@@ -497,15 +506,19 @@ class GlMediaGridView @JvmOverloads constructor(
                         val token = Any()
                         if (inFlightDecodes.putIfAbsent(h, token) != null) continue
                         val genAtReq = w.gen
-                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok, discarded ->
+                        ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { saveFlags, fallbackBmp, discarded ->
                             if (!inFlightDecodes.remove(h, token)) return@decodeAndCacheForAtlas
                             if (attachGen.get() != myAttachGen || dataGen.get() != genAtReq) {
                                 return@decodeAndCacheForAtlas
                             }
-                            if (!discarded && !ok && !highSpeed) {
+                            if (!discarded && (saveFlags and ThumbEngine.SAVE_MICRO_OK) == 0 && !highSpeed) {
+                                // H-04: Micro 永続化失敗時は失敗集合へ登録し、無限再デコードを防止
                                 failedHashes.add(h)
                             }
-                            if (ok) {
+                            if (fallbackBmp != null) {
+                                enqueueRamFallbackUpload(h, fallbackBmp, epoch, w.seq)
+                            } else if (saveFlags != 0) {
+                                syncMissGeneration.incrementAndGet()
                                 requestRenderOnce()
                             }
                             val nDone = decodedSinceWake.incrementAndGet()
@@ -532,6 +545,40 @@ class GlMediaGridView @JvmOverloads constructor(
         loaderThread = t
     }
 
+    private fun enqueueRamFallbackUpload(hash: Long, src: Bitmap, epoch: Int, seq: Int) {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0 || glState != GlState.READY || glEpoch.get() != epoch) return
+        val job = freeJobs.poll() ?: return
+        try {
+            val side = minOf(src.width, src.height)
+            val sx = (src.width - side) / 2
+            val sy = (src.height - side) / 2
+            val bmp = Bitmap.createBitmap(ULTRA_DIM, ULTRA_DIM, Bitmap.Config.RGB_565)
+            val c = Canvas(bmp)
+            c.drawColor(Color.BLACK)
+            c.drawBitmap(src, Rect(sx, sy, sx + side, sy + side), Rect(0, 0, ULTRA_DIM, ULTRA_DIM), null)
+            job.hashes[0] = hash
+            job.hitMask[0] = 1
+            job.buf.clear()
+            bmp.copyPixelsToBuffer(job.buf)
+            bmp.recycle()
+            val tmp = IntArray(1)
+            val reserved = tier0Layers.reserveAndMarkPending(epoch, job.hashes, job.hitMask, 1, job.layers, tmp)
+            if (reserved <= 0) {
+                freeJobs.offer(job)
+                return
+            }
+            job.tileDim = ULTRA_DIM
+            job.count = 1
+            job.nextIndex = 0
+            job.epoch = epoch
+            job.seq = seq
+            uploadQueue.offer(job)
+            requestRenderOnce()
+        } catch (_: Throwable) {
+            freeJobs.offer(job)
+        }
+    }
+
     private fun enqueueMmapBatches(
         tileDim: Int,
         pool: LayerPool,
@@ -544,10 +591,15 @@ class GlMediaGridView @JvmOverloads constructor(
         val n = hashes.size
         while (idx < n && glState == GlState.READY && glEpoch.get() == epoch) {
             if (highSpeed && seq < windowSeq.get() - 1) break
-            val job = freeJobs.poll()
+            var job = freeJobs.poll()
             if (job == null) {
+                // M-03: フラグ設定後に再 poll して通知の取りこぼし（lost wakeup）を防ぐ
                 jobsExhausted.set(true)
-                break
+                job = freeJobs.poll()
+                if (job == null) {
+                    break
+                }
+                jobsExhausted.set(false)
             }
             val count = (n - idx).coerceAtMost(BATCH_MAX)
             for (i in 0 until count) job.hashes[i] = hashes[idx + i]
@@ -599,6 +651,10 @@ class GlMediaGridView @JvmOverloads constructor(
         private val syncHitMask = ByteArray(SYNC_CHUNK)
         private val syncLayers = IntArray(SYNC_CHUNK)
         private val syncTmpLayers = IntArray(SYNC_CHUNK)
+        // M-02: 直近で mmap ミスと判明したハッシュを一時スキップし、後続の生成済みタイルを飢餓にしない
+        private val syncMissSkip = HashMap<Long, Long>(256)
+        private var lastSyncMissGen = 0
+        private var lastSyncDataGen = -1
         private val syncBuf: ByteBuffer = ByteBuffer
             .allocateDirect(SYNC_BATCH_MAX * ULTRA_DIM * ULTRA_DIM * 2)
             .order(ByteOrder.nativeOrder())
@@ -962,6 +1018,15 @@ class GlMediaGridView @JvmOverloads constructor(
             val lastRow = if (totalRows > 0) ((sy + viewH) / cs).toInt().coerceIn(firstRow, totalRows - 1) else -1
 
             // 1. Synchronous fast-path: chunked mmap read + batched upload under unified frame budget
+            val curDataGen = dataGen.get()
+            val curMissGen = syncMissGeneration.get()
+            if (curDataGen != lastSyncDataGen || curMissGen != lastSyncMissGen) {
+                syncMissSkip.clear()
+                lastSyncDataGen = curDataGen
+                lastSyncMissGen = curMissGen
+            } else if (syncMissSkip.size > 1024) {
+                syncMissSkip.clear()
+            }
             if (cs > 0f && lastRow >= firstRow) {
                 var needSync = 0
                 var hasOverflow = false
@@ -972,6 +1037,11 @@ class GlMediaGridView @JvmOverloads constructor(
                         val item = list[idx] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
                         if (tier1Layers.lookup(h) < 0 && tier0Layers.lookup(h) < 0 && !tier0Layers.isPending(h)) {
+                            val skipUntil = syncMissSkip[h]
+                            if (skipUntil != null) {
+                                if (tStartNs < skipUntil) continue
+                                syncMissSkip.remove(h)
+                            }
                             if (needSync < SYNC_BATCH_MAX) {
                                 syncHashes[needSync++] = h
                             } else {
@@ -986,7 +1056,7 @@ class GlMediaGridView @JvmOverloads constructor(
                     var offset = 0
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D_ARRAY, texUltra)
                     while (offset < needSync) {
-                        // P1-E: mmap 取得前からフレーム予算を判定する
+                        // P1-E / M-01: 先頭チャンク(16件)のみ最低進捗保証し、以降は mmap 取得前・転送中ともに予算判定
                         if (offset > 0 && System.nanoTime() >= frameUploadDeadlineNs) {
                             needMoreRender = true
                             break
@@ -996,6 +1066,12 @@ class GlMediaGridView @JvmOverloads constructor(
                         syncBuf.clear()
                         val hits = FmCore.fillDirectBufferFromMmapCount(syncChunkHashes, chunkLen, ULTRA_DIM, syncBuf, syncHitMask)
                         unbakedCount += (chunkLen - hits).coerceAtLeast(0)
+                        val missExpireNs = tStartNs + 300_000_000L
+                        for (i in 0 until chunkLen) {
+                            if (syncHitMask[i].toInt() == 0) {
+                                syncMissSkip[syncChunkHashes[i]] = missExpireNs
+                            }
+                        }
                         if (hits > 0) {
                             val reserved = tier0Layers.reserveAndMarkPending(curEpoch, syncChunkHashes, syncHitMask, chunkLen, syncLayers, syncTmpLayers)
                             if (reserved > 0) {
@@ -1010,7 +1086,7 @@ class GlMediaGridView @JvmOverloads constructor(
                                     pool = tier0Layers,
                                     maxUploads = SYNC_BATCH_MAX,
                                     deadlineNs = frameUploadDeadlineNs,
-                                    enforceDeadline = false,
+                                    enforceDeadline = offset > 0,
                                     checkAlreadyInPool = false,
                                     initialUploaded = uploadedTiles
                                 )
@@ -1455,15 +1531,27 @@ class GlMediaGridView @JvmOverloads constructor(
         }
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
+    private fun updateFrameBudget() {
         val hz = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             display?.refreshRate ?: 60f
         } else {
-            60f
+            @Suppress("DEPRECATION")
+            display?.refreshRate ?: 60f
         }.coerceIn(30f, 240f)
-        // リフレッシュ周期の約 65% を同期＋背景アップロード合算予算に割り当て（120Hz≈5.4ms, 60Hz≈10.8ms）
+        // リフレッシュ周期の約 65% を同期＋背景アップロード合算予算に割り当て（120Hz≈5.4ms, 60Hzは上限10ms）
         frameBudgetNs = ((1_000_000_000.0 / hz) * 0.65).toLong().coerceIn(3_000_000L, 10_000_000L)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) {
+            updateFrameBudget()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        updateFrameBudget()
         attachGen.incrementAndGet()
         startLoaderIfNeeded()
         updateVisibleWindow()
