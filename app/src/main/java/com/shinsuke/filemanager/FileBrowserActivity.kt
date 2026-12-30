@@ -43,6 +43,8 @@ class FileBrowserActivity : AppCompatActivity() {
     private var loadJob: Job? = null
     private var searchJob: Job? = null
     private var searchActive = false
+    private var lastSearchQuery = ""
+    private var dirList: List<Node> = emptyList()
     private val displayGuard = DisplayRequestGuard()
     private var pendingHideSearchRunnable: Runnable? = null
     private var pendingMove = false
@@ -267,6 +269,7 @@ class FileBrowserActivity : AppCompatActivity() {
         loadJob?.cancel()
         searchJob?.cancel()
         searchActive = false
+        lastSearchQuery = ""
         hideSearchProgress()
 
         currentDir = targetDir
@@ -282,17 +285,18 @@ class FileBrowserActivity : AppCompatActivity() {
                     Prefs.favorites(this@FileBrowserActivity).sorted().map { Node(File(it)) }
                 }
                 else -> {
-                    val c = DirCache.get(targetDir.absolutePath)
+                    val c = DirCache.get(targetDir.absolutePath, showHidden, sortKey, sortAsc)
                     if (c != null) c
                     else listDirAsync(targetDir, showHidden, sortKey, sortAsc)
                         .also {
                             if (displayGuard.shouldApply(req)) {
-                                DirCache.put(targetDir.absolutePath, it)
+                                DirCache.put(targetDir.absolutePath, showHidden, sortKey, sortAsc, it)
                             }
                         }
                 }
             }
             if (!displayGuard.shouldApply(req) || isFinishing || isDestroyed) return@launch
+            dirList = items
             fullList = items
             applyQuery()
             updatePasteBar()
@@ -716,6 +720,7 @@ class FileBrowserActivity : AppCompatActivity() {
         loadJob?.cancel()
         searchJob?.cancel()
         searchActive = true
+        lastSearchQuery = q
         val sp = findViewById<TextView>(R.id.searchProgress)
         pendingHideSearchRunnable?.let { sp.removeCallbacks(it) }
         pendingHideSearchRunnable = null
@@ -765,11 +770,39 @@ class FileBrowserActivity : AppCompatActivity() {
             override fun onQueryTextChange(q: String?): Boolean {
                 val next = q ?: ""
                 query = next
-                if (next.isEmpty() && searchActive) {
-                    load(currentDir)
-                } else {
-                    applyQuery()
+                if (searchActive) {
+                    val searchRunning = searchJob?.isActive == true
+                    val isRefining = lastSearchQuery.isNotEmpty() &&
+                        next.startsWith(lastSearchQuery, ignoreCase = true)
+                    if (next.isEmpty()) {
+                        searchJob?.cancel()
+                        lastSearchQuery = ""
+                        searchActive = false
+                        hideSearchProgress()
+                        displayGuard.begin(
+                            DisplayRequestKey(currentDir.absolutePath, mode, Prefs.showHidden, Prefs.sortKey, Prefs.sortAsc, "", isSearch = false)
+                        )
+                        load(currentDir)
+                        return true
+                    } else if (searchRunning && next != lastSearchQuery) {
+                        // 検索中の文字列変更時は進行中の検索結果を破棄して古い結果の上書きを防ぐ
+                        searchJob?.cancel()
+                        lastSearchQuery = ""
+                        searchActive = false
+                        hideSearchProgress()
+                        displayGuard.begin(
+                            DisplayRequestKey(currentDir.absolutePath, mode, Prefs.showHidden, Prefs.sortKey, Prefs.sortAsc, next, isSearch = false)
+                        )
+                        fullList = dirList
+                    } else if (!searchRunning && !isRefining) {
+                        // 検索完了後に別クエリへ変わったら通常ディレクトリ一覧へ戻して取りこぼしを防ぐ
+                        lastSearchQuery = ""
+                        searchActive = false
+                        hideSearchProgress()
+                        fullList = dirList
+                    }
                 }
+                applyQuery()
                 return true
             }
         })

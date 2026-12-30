@@ -47,4 +47,23 @@ class FileBrowserLoadGuardTest {
         assertFalse(guard.shouldApply(before))
         assertTrue(guard.shouldApply(after))
     }
+
+    @Test
+    fun searchQueryChange_whileCatRunning_dropsStaleCatResult() {
+        val guard = DisplayRequestGuard()
+        val catReq = guard.begin(DisplayRequestKey("/a", 0, false, 0, true, "cat", isSearch = true))
+        val dogLocalReq = guard.begin(DisplayRequestKey("/a", 0, false, 0, true, "dog", isSearch = false))
+
+        assertFalse("Delayed 'cat' search result must not apply after query changed to 'dog'", guard.shouldApply(catReq))
+        assertTrue(guard.shouldApply(dogLocalReq))
+    }
+
+    @Test
+    fun dirCacheKey_distinguishesHiddenAndSortSettings() {
+        val k1 = DirCache.key("/a", showHidden = false, sortKey = 0, sortAsc = true)
+        val k2 = DirCache.key("/a", showHidden = true, sortKey = 0, sortAsc = true)
+        val k3 = DirCache.key("/a", showHidden = false, sortKey = 1, sortAsc = true)
+        val k4 = DirCache.key("/a", showHidden = false, sortKey = 0, sortAsc = false)
+        assertEquals(4, setOf(k1, k2, k3, k4).size)
+    }
 }
