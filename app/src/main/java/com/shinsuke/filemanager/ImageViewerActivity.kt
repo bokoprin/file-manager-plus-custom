@@ -73,6 +73,7 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private companion object {
         const val PAYLOAD_STATE = "state"
+        const val FIT_THUMB_DIM = 384
     }
 
     private lateinit var rootView: View
@@ -179,11 +180,36 @@ class ImageViewerActivity : AppCompatActivity() {
     private val midGen = AtomicInteger(0)
     private val decodeKeyToItem = ConcurrentHashMap<String, ViewerItem>()
 
-    private val fullCache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
+    private val fullCache = object : LruCache<String, Bitmap>(40 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
-    private val midCache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+    private val midCache = object : LruCache<String, Bitmap>(28 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val fitCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private val fitExec = ThreadPoolExecutor(
+        2, 2, 30L, TimeUnit.SECONDS,
+        object : LinkedBlockingDeque<Runnable>() {
+            override fun offer(e: Runnable): Boolean = super.offerFirst(e)
+            override fun offer(e: Runnable, timeout: Long, unit: TimeUnit): Boolean =
+                super.offerFirst(e, timeout, unit)
+            override fun take(): Runnable = super.takeFirst()
+            override fun poll(): Runnable? = super.pollFirst()
+            override fun poll(timeout: Long, unit: TimeUnit): Runnable? = super.pollFirst(timeout, unit)
+        }
+    )
+    private lateinit var scrubPredictor: ScrubPredictor
+    private val prepLatencyTracker = PrepLatencyTracker(64)
+    private var framePeriodSec = 1f / 60f
+    private var pendingScrubPosF = Float.NaN
+    private var pendingScrubPos = RecyclerView.NO_POSITION
+    private var pendingScrubFromStrip = false
+    private var scrubFrameScheduled = false
+    private val scrubFrameRunnable = Runnable {
+        scrubFrameScheduled = false
+        applyPendingScrubFrame()
     }
     private val fullCoordinator = CoalescedDecodeCoordinator<Bitmap>(
         decode = { dKey ->
@@ -195,10 +221,24 @@ class ImageViewerActivity : AppCompatActivity() {
     private val midCoordinator = CoalescedDecodeCoordinator<Bitmap>(
         decode = { dKey ->
             val item = decodeKeyToItem[dKey] ?: return@CoalescedDecodeCoordinator null
-            midCache.get(dKey) ?: decodeMid(applicationContext, item)
+            val t0 = System.nanoTime()
+            val res = midCache.get(dKey) ?: decodeMid(applicationContext, item)
+            if (res != null) prepLatencyTracker.recordUs((System.nanoTime() - t0) / 1000L)
+            res
         },
         onCacheWrite = { dKey, bmp -> midCache.put(dKey, bmp) }
     )
+    private val fitCoordinator = CoalescedDecodeCoordinator<Bitmap>(
+        decode = { dKey ->
+            val item = decodeKeyToItem[dKey] ?: return@CoalescedDecodeCoordinator null
+            val t0 = System.nanoTime()
+            val res = fitCache.get(dKey) ?: decodeFitThumb(applicationContext, item, FIT_THUMB_DIM)
+            if (res != null) prepLatencyTracker.recordUs((System.nanoTime() - t0) / 1000L)
+            res
+        },
+        onCacheWrite = { dKey, bmp -> fitCache.put(dKey, bmp) }
+    )
+    private var lastPredictedFitKeys: Set<String> = emptySet()
     private var pendingPreDrawDismiss: android.view.ViewTreeObserver.OnPreDrawListener? = null
     private var pendingPreDrawView: View? = null
 
@@ -242,6 +282,14 @@ class ImageViewerActivity : AppCompatActivity() {
             finish()
             return
         }
+        scrubPredictor = ScrubPredictor(items.size)
+        val hz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.refreshRate ?: 60f
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.refreshRate
+        }
+        framePeriodSec = (1f / hz.coerceIn(30f, 240f))
         val restoredPos = savedInstanceState?.getInt("viewer_pos", ViewerSession.startIndex) ?: ViewerSession.startIndex
         currentPos = restoredPos.coerceIn(0, items.size - 1)
 
@@ -415,6 +463,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 draggingStrip = newState != RecyclerView.SCROLL_STATE_IDLE
                 if (draggingStrip && !wasDragging) {
                     scrubStepCount = 0
+                    scrubPredictor.reset()
                     clearFullDecodeQueue()
                     showScrubPreview(currentPos)
                 } else if (!draggingStrip && wasDragging && !stripDragging && !stripFlinging) {
@@ -424,31 +473,25 @@ class ImageViewerActivity : AppCompatActivity() {
 
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 if (!draggingStrip && !stripDragging && !stripFlinging) return
-                val centerX = rv.width / 2
+                val centerX = rv.width / 2f
                 var bestPos = RecyclerView.NO_POSITION
-                var bestDist = Int.MAX_VALUE
+                var bestDist = Float.MAX_VALUE
+                var bestChildCenter = centerX
                 for (i in 0 until rv.childCount) {
                     val child = rv.getChildAt(i)
-                    val childCenter = (child.left + child.right) / 2
+                    val childCenter = (child.left + child.right) * 0.5f
                     val dist = kotlin.math.abs(childCenter - centerX)
                     if (dist < bestDist) {
                         bestDist = dist
+                        bestChildCenter = childCenter
                         bestPos = rv.getChildAdapterPosition(child)
                     }
                 }
-                if (bestPos != RecyclerView.NO_POSITION && bestPos != currentPos) {
-                    val old = currentPos
-                    lastDir = if (bestPos > old) 1 else -1
-                    currentPos = bestPos
-                    updateOverlayInfo()
-                    showScrubPreview(bestPos)
-                    thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
-                    thumbAdapter.notifyItemChanged(bestPos, PAYLOAD_STATE)
-                    scrubStepCount++
-                    if (scrubStepCount % 6 == 0) {
-                        prefetchMid(bestPos, lastDir, 16, 4)
-                        prefetchThumbnails(bestPos, lastDir, 40, 8)
-                    }
+                if (bestPos != RecyclerView.NO_POSITION) {
+                    val frac = ((centerX - bestChildCenter) / thumbSpanPx).coerceIn(-0.49f, 0.49f)
+                    val posF = (bestPos + frac).coerceIn(0f, (items.size - 1).coerceAtLeast(0).toFloat())
+                    scrubPredictor.record(posF, System.nanoTime())
+                    scheduleScrubFrame(posF, bestPos, fromStrip = true)
                 }
             }
         })
@@ -647,20 +690,67 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyHiddenScrollPosition() {
-        if (items.isEmpty()) return
-        val newPos = kotlin.math.round(hiddenScrollX / thumbSpanPx).toInt().coerceIn(0, items.size - 1)
-        if (newPos != currentPos) {
-            lastDir = if (newPos > currentPos) 1 else -1
-            currentPos = newPos
-            showScrubPreview(newPos)
-            tvScrubCounter.text = "${newPos + 1} / ${items.size}"
+    private fun scheduleScrubFrame(posF: Float, pos: Int, fromStrip: Boolean) {
+        pendingScrubPosF = posF
+        pendingScrubPos = pos
+        pendingScrubFromStrip = fromStrip
+        if (!scrubFrameScheduled && ::rootView.isInitialized) {
+            scrubFrameScheduled = true
+            rootView.postOnAnimation(scrubFrameRunnable)
+        }
+    }
+
+    private fun cancelPendingScrubFrame() {
+        scrubFrameScheduled = false
+        pendingScrubPos = RecyclerView.NO_POSITION
+        pendingScrubPosF = Float.NaN
+        if (::rootView.isInitialized) {
+            rootView.removeCallbacks(scrubFrameRunnable)
+        }
+    }
+
+    private fun applyPendingScrubFrame() {
+        val pos = pendingScrubPos
+        val posF = pendingScrubPosF
+        val fromStrip = pendingScrubFromStrip
+        pendingScrubPos = RecyclerView.NO_POSITION
+        if (pos == RecyclerView.NO_POSITION || pos !in items.indices) return
+        if (!isScrubbing() && !hiddenFlinging) return
+        if (pos != currentPos) {
+            val old = currentPos
+            lastDir = if (pos > old) 1 else -1
+            currentPos = pos
+            showScrubPreview(pos)
+            if (fromStrip) {
+                updateScrubCounterText()
+                thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
+                thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
+            } else {
+                tvScrubCounter.text = "${pos + 1} / ${items.size}"
+            }
             scrubStepCount++
-            if (scrubStepCount % 6 == 0) {
-                prefetchMid(newPos, lastDir, 16, 4)
-                prefetchThumbnails(newPos, lastDir, 40, 8)
+        }
+        val velAbs = kotlin.math.abs(scrubPredictor.currentVelocity())
+        val isFast = velAbs >= 30f
+        if (!posF.isNaN()) {
+            val p95 = prepLatencyTracker.p95Sec(0.02f)
+            val predicted = scrubPredictor.predictIndices(posF, framePeriodSec, p95, highSpeed = isFast, maxCandidates = 16)
+            prefetchPredictedFitThumbs(predicted)
+            if (!isFast || scrubStepCount % 3 == 0) {
+                prefetchMidPredicted(predicted, pos, lastDir, highSpeed = isFast)
+            }
+            if (!isFast && scrubStepCount % 4 == 0) {
+                prefetchThumbnails(pos, lastDir, 32, 8)
             }
         }
+    }
+
+    private fun applyHiddenScrollPosition() {
+        if (items.isEmpty()) return
+        val posF = (hiddenScrollX / thumbSpanPx).coerceIn(0f, (items.size - 1).toFloat())
+        val newPos = kotlin.math.round(posF).toInt().coerceIn(0, items.size - 1)
+        scrubPredictor.record(posF, System.nanoTime())
+        scheduleScrubFrame(posF, newPos, fromStrip = false)
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -984,6 +1074,7 @@ class ImageViewerActivity : AppCompatActivity() {
         }
         stopHiddenFling()
         stopStripFling()
+        cancelPendingScrubFrame()
         recycleVelocityTracker()
         stripVelocityTracker?.recycle()
         stripVelocityTracker = null
@@ -994,9 +1085,11 @@ class ImageViewerActivity : AppCompatActivity() {
         viewerExec.shutdownNow()
         currentMidExec.shutdownNow()
         prefetchMidExec.shutdownNow()
+        fitExec.shutdownNow()
         decodeKeyToItem.clear()
         fullCache.evictAll()
         midCache.evictAll()
+        fitCache.evictAll()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1057,8 +1150,10 @@ class ImageViewerActivity : AppCompatActivity() {
         val itemKey = keyFor(item)
         val fullKey = decodeKeyFor(item, "full")
         val midKey = decodeKeyFor(item, "mid")
+        val fitKey = fitThumbKeyFor(item)
         decodeKeyToItem[fullKey] = item
         decodeKeyToItem[midKey] = item
+        decodeKeyToItem[fitKey] = item
 
         fullCache.get(fullKey)?.let {
             scrubPreview.tag = null
@@ -1070,20 +1165,35 @@ class ImageViewerActivity : AppCompatActivity() {
             applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.MID, it)
             return
         }
-        val tKey = thumbKeyFor(item)
-        scrubPreview.tag = tKey
-        val cachedThumb = ThumbEngine.getCachedOrMicroSync(tKey)
-        if (cachedThumb != null) {
-            applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.SQUARE, cachedThumb)
+        // P1-B: 全体像プレビュー（FIT_THUMB）を一覧正方形より優先する
+        val cachedFit = fitCache.get(fitKey)
+        if (cachedFit != null) {
+            scrubPreview.tag = null
+            applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.FIT_THUMB, cachedFit)
         } else {
-            val prevKey = scrubPreview.getTag(R.id.scrubPreview) as? String
-            if (prevKey != itemKey) {
-                scrubPreview.setTag(R.id.scrubPreview, itemKey)
-                scrubPreview.setTag(R.id.pager, ViewerQualityTier.NONE)
-                scrubPreview.setImageDrawable(null)
+            val tKey = thumbKeyFor(item)
+            scrubPreview.tag = tKey
+            val cachedThumb = ThumbEngine.getCached(tKey)
+            if (cachedThumb != null) {
+                applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.SQUARE, cachedThumb)
+            } else {
+                val prevKey = scrubPreview.getTag(R.id.scrubPreview) as? String
+                if (prevKey != itemKey) {
+                    scrubPreview.setTag(R.id.scrubPreview, itemKey)
+                    scrubPreview.setTag(R.id.pager, ViewerQualityTier.NONE)
+                    scrubPreview.setImageDrawable(null)
+                }
             }
-            val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
-            ThumbEngine.load(this, tKey, MediaBrowserActivity.M_IMAGES, scrubPreview, uri, item.path, 224)
+            // 非同期で全体像 FIT_THUMB を先に準備する（正方形の代用を長引かせない）
+            fitCoordinator.request(fitKey, fitExec) { fitBmp ->
+                if (fitBmp == null) return@request
+                runOnUiThread {
+                    if (scrubGeneration.get() == sGen && isScrubbing() && !isFinishing && !isDestroyed) {
+                        scrubPreview.tag = null
+                        applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.FIT_THUMB, fitBmp)
+                    }
+                }
+            }
         }
         // P0-2: 現在要求を最新1件の専用枠に置き、先読み更新（prefetchMidQueue.clear）で消されないようにする
         currentMidSlot.submit {
@@ -1163,6 +1273,7 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     private fun finishScrub() {
+        cancelPendingScrubFrame()
         clearFullDecodeQueue()
         val pos = currentPos
         if (scrubInitialPos != RecyclerView.NO_POSITION) {
@@ -1336,10 +1447,13 @@ class ImageViewerActivity : AppCompatActivity() {
             if (k in deletedKeys) {
                 val fk = decodeKeyFor(it, "full")
                 val mk = decodeKeyFor(it, "mid")
+                val fitK = fitThumbKeyFor(it)
                 fullCache.remove(fk)
                 midCache.remove(mk)
+                fitCache.remove(fitK)
                 decodeKeyToItem.remove(fk)
                 decodeKeyToItem.remove(mk)
+                decodeKeyToItem.remove(fitK)
                 selectedItems.remove(k)
             }
         }
@@ -1883,6 +1997,110 @@ class ImageViewerActivity : AppCompatActivity() {
     private fun decodeKeyFor(item: ViewerItem, tierTag: String): String =
         "$tierTag:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.uri ?: item.name}"
 
+    private fun fitThumbKeyFor(item: ViewerItem): String =
+        "fit1:exif:${item.id}:${item.mtime}:${item.size}:$FIT_THUMB_DIM:${item.path ?: item.uri ?: item.name}"
+
+    private fun prefetchPredictedFitThumbs(predicted: List<Int>) {
+        if (predicted.isEmpty()) return
+        val newKeys = HashSet<String>(predicted.size)
+        for (idx in predicted) {
+            val it = items.getOrNull(idx) ?: continue
+            val fk = fitThumbKeyFor(it)
+            newKeys.add(fk)
+            decodeKeyToItem[fk] = it
+            if (fitCache.get(fk) == null && midCache.get(decodeKeyFor(it, "mid")) == null &&
+                fullCache.get(decodeKeyFor(it, "full")) == null
+            ) {
+                fitCoordinator.request(fk, fitExec) { _ -> }
+            }
+        }
+        // 窓の差分だけ未着手の古い予測をキャンセル（現在位置は保護）
+        val curFitKey = items.getOrNull(currentPos)?.let(::fitThumbKeyFor)
+        val protected = if (curFitKey != null) setOf(curFitKey) else emptySet()
+        for (oldKey in lastPredictedFitKeys) {
+            if (oldKey !in newKeys) {
+                fitCoordinator.cancelIfNotStarted(oldKey, protected)
+            }
+        }
+        lastPredictedFitKeys = newKeys
+    }
+
+    private fun prefetchMidPredicted(predicted: List<Int>, curPos: Int, dir: Int, highSpeed: Boolean) {
+        val mGen = midGen.incrementAndGet()
+        if (highSpeed) {
+            // 高速時は予測先・減速先のみ少数に絞る（毎回の全消去は最小化）
+            val targets = predicted.take(6).filter { it != curPos }
+            for (idx in targets.asReversed()) {
+                val it = items.getOrNull(idx) ?: continue
+                val midKey = decodeKeyFor(it, "mid")
+                val fullKey = decodeKeyFor(it, "full")
+                decodeKeyToItem[midKey] = it
+                if (midCache.get(midKey) == null && fullCache.get(fullKey) == null) {
+                    midCoordinator.request(midKey, prefetchMidExec) { _ ->
+                        if (mGen != midGen.get()) return@request
+                    }
+                }
+            }
+        } else {
+            prefetchMid(curPos, dir, 12, 4)
+        }
+    }
+
+    private fun decodeFitThumb(ctx: Context, item: ViewerItem, maxLong: Int): Bitmap? {
+        val path = item.path
+        if (path != null) {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                    var sample = 1
+                    while (longest / (sample * 2) >= maxLong) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
+                    BitmapFactory.decodeFile(path, opts)?.let { raw ->
+                        val oriented = ThumbEngine.applyExifIfNeeded(path, raw)
+                        val oLong = maxOf(oriented.width, oriented.height)
+                        return if (oLong > (maxLong * 3) / 2) {
+                            val s = maxLong.toFloat() / oLong.toFloat()
+                            val tw = (oriented.width * s).toInt().coerceAtLeast(1)
+                            val th = (oriented.height * s).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(oriented, tw, th, true).also {
+                                if (it !== oriented) oriented.recycle()
+                            }
+                        } else oriented
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val uri = uriFor(item) ?: return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                while (longest / (sample * 2) >= maxLong) {
+                    sample *= 2
+                }
+            }
+            ctx.contentResolver.openInputStream(uri)?.use {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun thumbKeyFor(item: ViewerItem): String {
         item.cachedThumbKey?.let { return it }
         return "v3:${MediaBrowserActivity.M_IMAGES}:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.name}".also {
@@ -1974,7 +2192,16 @@ class ImageViewerActivity : AppCompatActivity() {
                         inPreferredConfig = Bitmap.Config.RGB_565
                     }
                     BitmapFactory.decodeFile(path, opts)?.let { raw ->
-                        return ThumbEngine.applyExifIfNeeded(path, raw)
+                        val oriented = ThumbEngine.applyExifIfNeeded(path, raw)
+                        val oLong = maxOf(oriented.width, oriented.height)
+                        return if (oLong > (maxLong * 3) / 2) {
+                            val s = maxLong.toFloat() / oLong.toFloat()
+                            val tw = (oriented.width * s).toInt().coerceAtLeast(1)
+                            val th = (oriented.height * s).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(oriented, tw, th, true).also {
+                                if (it !== oriented) oriented.recycle()
+                            }
+                        } else oriented
                     }
                 }
             } catch (_: Throwable) {
@@ -2141,11 +2368,16 @@ class ImageViewerActivity : AppCompatActivity() {
             if (midBmp != null) {
                 applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.MID, midBmp)
             } else {
-                val thumbBmp = ThumbEngine.getCached(thumbKeyFor(item))
-                if (thumbBmp != null) {
-                    applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.SQUARE, thumbBmp)
-                } else if (prevTag != itemKey) {
-                    holder.img.setImageDrawable(null)
+                val fitBmp = fitCache.get(fitThumbKeyFor(item))
+                if (fitBmp != null) {
+                    applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.FIT_THUMB, fitBmp)
+                } else {
+                    val thumbBmp = ThumbEngine.getCached(thumbKeyFor(item))
+                    if (thumbBmp != null) {
+                        applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.SQUARE, thumbBmp)
+                    } else if (prevTag != itemKey) {
+                        holder.img.setImageDrawable(null)
+                    }
                 }
             }
             if (isScrubbing()) return
@@ -2210,9 +2442,10 @@ class ImageViewerActivity : AppCompatActivity() {
             holder.selCheck.visibility = if (isSel) View.VISIBLE else View.GONE
             holder.itemView.isSelected = isSel
             holder.itemView.contentDescription = item.name
-            val syncBmp = ThumbEngine.getCachedOrMicroSync(key)
-            if (syncBmp != null) {
-                holder.thumb.setImageBitmap(syncBmp)
+            // RAM参照を優先し、ミス時のみバックグラウンド読込（UIスレッドの同期mmap/ハッシュを抑制）
+            val ramBmp = ThumbEngine.getCached(key)
+            if (ramBmp != null) {
+                holder.thumb.setImageBitmap(ramBmp)
                 return
             }
             val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
