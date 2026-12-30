@@ -164,9 +164,10 @@ class ImageViewerActivity : AppCompatActivity() {
     }
     private val viewerExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, viewerLifoQueue)
     private val viewerGen = AtomicInteger(0)
-    private val inFlightFull = ConcurrentHashMap.newKeySet<String>()
 
-    private val midLifoQueue = object : LinkedBlockingDeque<Runnable>() {
+    private val currentMidExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, LinkedBlockingDeque())
+    private val currentMidSlot = LatestSlotExecutor(currentMidExec)
+    private val prefetchMidQueue = object : LinkedBlockingDeque<Runnable>() {
         override fun offer(e: Runnable): Boolean = super.offerFirst(e)
         override fun offer(e: Runnable, timeout: Long, unit: TimeUnit): Boolean =
             super.offerFirst(e, timeout, unit)
@@ -174,8 +175,9 @@ class ImageViewerActivity : AppCompatActivity() {
         override fun poll(): Runnable? = super.pollFirst()
         override fun poll(timeout: Long, unit: TimeUnit): Runnable? = super.pollFirst(timeout, unit)
     }
-    private val midExec = ThreadPoolExecutor(4, 4, 30L, TimeUnit.SECONDS, midLifoQueue)
+    private val prefetchMidExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, prefetchMidQueue)
     private val midGen = AtomicInteger(0)
+    private val decodeKeyToItem = ConcurrentHashMap<String, ViewerItem>()
 
     private val fullCache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -183,6 +185,22 @@ class ImageViewerActivity : AppCompatActivity() {
     private val midCache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+    private val fullCoordinator = CoalescedDecodeCoordinator<Bitmap>(
+        decode = { dKey ->
+            val item = decodeKeyToItem[dKey] ?: return@CoalescedDecodeCoordinator null
+            fullCache.get(dKey) ?: decodeItem(applicationContext, item)
+        },
+        onCacheWrite = { dKey, bmp -> fullCache.put(dKey, bmp) }
+    )
+    private val midCoordinator = CoalescedDecodeCoordinator<Bitmap>(
+        decode = { dKey ->
+            val item = decodeKeyToItem[dKey] ?: return@CoalescedDecodeCoordinator null
+            midCache.get(dKey) ?: decodeMid(applicationContext, item)
+        },
+        onCacheWrite = { dKey, bmp -> midCache.put(dKey, bmp) }
+    )
+    private var pendingPreDrawDismiss: android.view.ViewTreeObserver.OnPreDrawListener? = null
+    private var pendingPreDrawView: View? = null
 
     private val deleteLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -263,15 +281,19 @@ class ImageViewerActivity : AppCompatActivity() {
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
                 if (newState == RecyclerView.SCROLL_STATE_IDLE) {
                     val pos = layoutMgr.findFirstCompletelyVisibleItemPosition()
-                    if (pos != RecyclerView.NO_POSITION && pos != currentPos) {
-                        val old = currentPos
-                        lastDir = if (pos > old) 1 else -1
-                        currentPos = pos
-                        updateOverlayInfo()
-                        prefetchAround(pos, lastDir)
-                        thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
-                        thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
-                        scrollThumbToCenter(pos, smooth = true)
+                    if (pos != RecyclerView.NO_POSITION) {
+                        if (pos != currentPos) {
+                            val old = currentPos
+                            lastDir = if (pos > old) 1 else -1
+                            currentPos = pos
+                            updateOverlayInfo()
+                            prefetchAround(pos, lastDir)
+                            thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
+                            thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
+                            scrollThumbToCenter(pos, smooth = true)
+                        }
+                        // P0-3: IDLE確定時は位置変化の有無にかかわらず必ず現在位置の高解像度化を保証する
+                        ensureCurrentFull(pos)
                     }
                 }
             }
@@ -454,8 +476,10 @@ class ImageViewerActivity : AppCompatActivity() {
         if (::rootView.isInitialized) {
             rootView.removeCallbacks(hideSpeedBadgeRunnable)
         }
-        tvScrubCounter.visibility = View.GONE
-        tvScrubCounter.translationY = 0f
+        if (::tvScrubCounter.isInitialized) {
+            tvScrubCounter.visibility = View.GONE
+            tvScrubCounter.translationY = 0f
+        }
     }
 
     private fun updateScrubCounterText() {
@@ -953,6 +977,7 @@ class ImageViewerActivity : AppCompatActivity() {
     override fun onDestroy() {
         wallpaperDialog?.dismiss()
         wallpaperDialog = null
+        clearPendingPreDrawDismiss()
         super.onDestroy()
         if (::rootView.isInitialized) {
             rootView.removeCallbacks(hideSpeedBadgeRunnable)
@@ -965,9 +990,11 @@ class ImageViewerActivity : AppCompatActivity() {
         dismissScrubPreview()
         clearFullDecodeQueue()
         midGen.incrementAndGet()
-        midLifoQueue.clear()
+        prefetchMidQueue.clear()
         viewerExec.shutdownNow()
-        midExec.shutdownNow()
+        currentMidExec.shutdownNow()
+        prefetchMidExec.shutdownNow()
+        decodeKeyToItem.clear()
         fullCache.evictAll()
         midCache.evictAll()
     }
@@ -977,54 +1004,159 @@ class ImageViewerActivity : AppCompatActivity() {
         outState.putInt("viewer_pos", currentPos)
     }
 
+    private fun clearPendingPreDrawDismiss() {
+        val listener = pendingPreDrawDismiss
+        val view = pendingPreDrawView
+        pendingPreDrawDismiss = null
+        pendingPreDrawView = null
+        if (listener != null && view != null && view.viewTreeObserver.isAlive) {
+            view.viewTreeObserver.removeOnPreDrawListener(listener)
+        }
+    }
+
     private fun clearFullDecodeQueue() {
         viewerGen.incrementAndGet()
         viewerLifoQueue.clear()
-        inFlightFull.clear()
     }
 
     private fun dismissScrubPreview() {
+        clearPendingPreDrawDismiss()
         scrubGeneration.incrementAndGet()
-        scrubPreview.tag = null
-        scrubPreview.setTag(R.id.scrubPreview, null)
-        scrubPreview.setImageDrawable(null)
-        scrubPreview.visibility = View.GONE
+        if (::scrubPreview.isInitialized) {
+            scrubPreview.tag = null
+            scrubPreview.setTag(R.id.scrubPreview, null)
+            scrubPreview.setTag(R.id.pager, null)
+            scrubPreview.setImageDrawable(null)
+            scrubPreview.visibility = View.GONE
+        }
         hideScrubCounter()
+    }
+
+    private fun applyBitmapWithTier(
+        iv: ImageView,
+        itemKey: String,
+        tier: ViewerQualityTier,
+        bmp: Bitmap
+    ): Boolean {
+        val prevKey = iv.getTag(R.id.scrubPreview) as? String
+        val prevTier = (iv.getTag(R.id.pager) as? ViewerQualityTier) ?: ViewerQualityTier.NONE
+        if (!ViewerDisplayGuard.shouldApply(prevKey, prevTier, itemKey, tier)) {
+            return false
+        }
+        iv.setTag(R.id.scrubPreview, itemKey)
+        iv.setTag(R.id.pager, tier)
+        iv.setImageBitmap(bmp)
+        return true
     }
 
     private fun showScrubPreview(pos: Int) {
         val item = items.getOrNull(pos) ?: return
+        clearPendingPreDrawDismiss()
         val sGen = scrubGeneration.incrementAndGet()
         scrubPreview.visibility = View.VISIBLE
-        val fKey = keyFor(item)
-        scrubPreview.setTag(R.id.scrubPreview, fKey)
-        fullCache.get(fKey)?.let {
+        val itemKey = keyFor(item)
+        val fullKey = decodeKeyFor(item, "full")
+        val midKey = decodeKeyFor(item, "mid")
+        decodeKeyToItem[fullKey] = item
+        decodeKeyToItem[midKey] = item
+
+        fullCache.get(fullKey)?.let {
             scrubPreview.tag = null
-            scrubPreview.setImageBitmap(it)
+            applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.FULL, it)
             return
         }
-        midCache.get(fKey)?.let {
+        midCache.get(midKey)?.let {
             scrubPreview.tag = null
-            scrubPreview.setImageBitmap(it)
+            applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.MID, it)
             return
         }
         val tKey = thumbKeyFor(item)
         scrubPreview.tag = tKey
         val cachedThumb = ThumbEngine.getCachedOrMicroSync(tKey)
         if (cachedThumb != null) {
-            scrubPreview.setImageBitmap(cachedThumb)
+            applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.SQUARE, cachedThumb)
         } else {
+            val prevKey = scrubPreview.getTag(R.id.scrubPreview) as? String
+            if (prevKey != itemKey) {
+                scrubPreview.setTag(R.id.scrubPreview, itemKey)
+                scrubPreview.setTag(R.id.pager, ViewerQualityTier.NONE)
+                scrubPreview.setImageDrawable(null)
+            }
             val uri = if (item.id >= 0) Media.uriFor(item.id, MediaBrowserActivity.M_IMAGES) else item.uri
             ThumbEngine.load(this, tKey, MediaBrowserActivity.M_IMAGES, scrubPreview, uri, item.path, 224)
         }
-        // Run current scrub preview decode on viewerExec/dedicated priority without being cleared by prefetchMid
-        midExec.execute {
-            if (scrubGeneration.get() != sGen) return@execute
-            val bmp = midCache.get(fKey) ?: decodeMid(this, item)?.also { midCache.put(fKey, it) } ?: return@execute
+        // P0-2: 現在要求を最新1件の専用枠に置き、先読み更新（prefetchMidQueue.clear）で消されないようにする
+        currentMidSlot.submit {
+            if (scrubGeneration.get() != sGen || isFinishing || isDestroyed) return@submit
+            midCoordinator.request(midKey, currentMidExec) { bmp ->
+                if (bmp == null) return@request
+                runOnUiThread {
+                    if (scrubGeneration.get() == sGen && isScrubbing() && !isFinishing && !isDestroyed) {
+                        scrubPreview.tag = null
+                        applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.MID, bmp)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dismissPreviewAfterHolderPreDraw(holderImg: View, sGen: Long) {
+        clearPendingPreDrawDismiss()
+        val vto = holderImg.viewTreeObserver
+        if (!vto.isAlive) {
+            if (scrubGeneration.get() == sGen && !isScrubbing()) dismissScrubPreview()
+            return
+        }
+        val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (holderImg.viewTreeObserver.isAlive) {
+                    holderImg.viewTreeObserver.removeOnPreDrawListener(this)
+                }
+                if (pendingPreDrawDismiss === this) {
+                    pendingPreDrawDismiss = null
+                    pendingPreDrawView = null
+                }
+                if (scrubGeneration.get() == sGen && !isScrubbing()) {
+                    dismissScrubPreview()
+                }
+                return true
+            }
+        }
+        pendingPreDrawDismiss = listener
+        pendingPreDrawView = holderImg
+        vto.addOnPreDrawListener(listener)
+        holderImg.invalidate()
+        // 不可視等で onPreDraw が走らないケースの安全フォールバック
+        holderImg.post {
+            if (pendingPreDrawDismiss === listener && scrubGeneration.get() == sGen && !isScrubbing()) {
+                dismissScrubPreview()
+            }
+        }
+    }
+
+    private fun ensureCurrentFull(pos: Int) {
+        val item = items.getOrNull(pos) ?: return
+        val itemKey = keyFor(item)
+        val fullKey = decodeKeyFor(item, "full")
+        decodeKeyToItem[fullKey] = item
+        val holder = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
+        val cached = fullCache.get(fullKey)
+        if (cached != null) {
+            if (holder != null && holder.img.tag == itemKey) {
+                applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.FULL, cached)
+            }
+            return
+        }
+        val reqGen = viewerGen.get()
+        fullCoordinator.request(fullKey, viewerExec) { bmp ->
             runOnUiThread {
-                if (scrubGeneration.get() == sGen && isScrubbing()) {
-                    scrubPreview.tag = null
-                    scrubPreview.setImageBitmap(bmp)
+                if (isFinishing || isDestroyed || currentPos != pos) return@runOnUiThread
+                val curHolder = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
+                if (bmp != null && curHolder != null && curHolder.img.tag == itemKey) {
+                    // ズーム中でも同キーの高画質昇格のみ許可し、ズーム状態は保持する
+                    applyBitmapWithTier(curHolder.img, itemKey, ViewerQualityTier.FULL, bmp)
+                } else if (bmp != null && reqGen == viewerGen.get()) {
+                    adapter.notifyItemChanged(pos)
                 }
             }
         }
@@ -1046,42 +1178,54 @@ class ImageViewerActivity : AppCompatActivity() {
         layoutMgr.scrollToPositionWithOffset(pos, 0)
         val item = items.getOrNull(pos)
         if (item != null) {
-            val fKey = keyFor(item)
-            val cached = fullCache.get(fKey)
+            val itemKey = keyFor(item)
+            val fullKey = decodeKeyFor(item, "full")
+            decodeKeyToItem[fullKey] = item
+            val cached = fullCache.get(fullKey)
             if (cached != null) {
-                scrubPreview.setImageBitmap(cached)
-                adapter.notifyItemChanged(pos)
-                pager.post {
-                    if (scrubGeneration.get() == sGen && !isScrubbing()) {
-                        dismissScrubPreview()
+                applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.FULL, cached)
+                val vh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
+                if (vh != null && vh.img.tag == itemKey) {
+                    applyBitmapWithTier(vh.img, itemKey, ViewerQualityTier.FULL, cached)
+                    dismissPreviewAfterHolderPreDraw(vh.img, sGen)
+                } else {
+                    adapter.notifyItemChanged(pos)
+                    pager.post {
+                        if (scrubGeneration.get() != sGen || isScrubbing()) return@post
+                        val nextVh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
+                        if (nextVh != null && nextVh.img.tag == itemKey) {
+                            applyBitmapWithTier(nextVh.img, itemKey, ViewerQualityTier.FULL, cached)
+                            dismissPreviewAfterHolderPreDraw(nextVh.img, sGen)
+                        } else {
+                            dismissScrubPreview()
+                        }
                     }
                 }
             } else {
-                val gen = viewerGen.get()
-                inFlightFull.add(fKey)
-                viewerExec.execute {
-                    try {
-                        if (gen != viewerGen.get() || scrubGeneration.get() != sGen) return@execute
-                        val bmp = fullCache.get(fKey) ?: decodeItem(this@ImageViewerActivity, item)?.also {
-                            fullCache.put(fKey, it)
+                fullCoordinator.request(fullKey, viewerExec) { bmp ->
+                    runOnUiThread {
+                        if (scrubGeneration.get() != sGen || isScrubbing() || currentPos != pos ||
+                            isFinishing || isDestroyed
+                        ) {
+                            return@runOnUiThread
                         }
-                        runOnUiThread {
-                            if (scrubGeneration.get() == sGen && !isScrubbing() && currentPos == pos) {
-                                if (bmp != null) {
-                                    scrubPreview.setImageBitmap(bmp)
-                                    adapter.notifyItemChanged(pos)
-                                    pager.post {
-                                        if (scrubGeneration.get() == sGen && !isScrubbing()) {
-                                            dismissScrubPreview()
-                                        }
+                        if (bmp != null) {
+                            applyBitmapWithTier(scrubPreview, itemKey, ViewerQualityTier.FULL, bmp)
+                            val vh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
+                            if (vh != null && vh.img.tag == itemKey) {
+                                applyBitmapWithTier(vh.img, itemKey, ViewerQualityTier.FULL, bmp)
+                                dismissPreviewAfterHolderPreDraw(vh.img, sGen)
+                            } else {
+                                adapter.notifyItemChanged(pos)
+                                pager.post {
+                                    if (scrubGeneration.get() == sGen && !isScrubbing()) {
+                                        dismissScrubPreview()
                                     }
-                                } else {
-                                    dismissScrubPreview()
                                 }
                             }
+                        } else {
+                            dismissScrubPreview()
                         }
-                    } finally {
-                        inFlightFull.remove(fKey)
                     }
                 }
             }
@@ -1187,9 +1331,19 @@ class ImageViewerActivity : AppCompatActivity() {
         setResult(RESULT_OK)
         val prevKey = items.getOrNull(currentPos)?.let(::keyFor)
         val prevPos = currentPos
+        for (it in items) {
+            val k = keyFor(it)
+            if (k in deletedKeys) {
+                val fk = decodeKeyFor(it, "full")
+                val mk = decodeKeyFor(it, "mid")
+                fullCache.remove(fk)
+                midCache.remove(mk)
+                decodeKeyToItem.remove(fk)
+                decodeKeyToItem.remove(mk)
+                selectedItems.remove(k)
+            }
+        }
         for (k in deletedKeys) {
-            fullCache.remove(k)
-            midCache.remove(k)
             selectedItems.remove(k)
         }
         items.removeAll { keyFor(it) in deletedKeys }
@@ -1726,6 +1880,9 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun keyFor(item: ViewerItem): String = "${item.id}:${item.path ?: item.uri ?: item.name}"
 
+    private fun decodeKeyFor(item: ViewerItem, tierTag: String): String =
+        "$tierTag:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.uri ?: item.name}"
+
     private fun thumbKeyFor(item: ViewerItem): String {
         item.cachedThumbKey?.let { return it }
         return "v3:${MediaBrowserActivity.M_IMAGES}:${item.id}:${item.mtime}:${item.size}:${item.path ?: item.name}".also {
@@ -1742,16 +1899,12 @@ class ImageViewerActivity : AppCompatActivity() {
         for (idx in fullIndices) {
             if (idx in items.indices) {
                 val it = items[idx]
-                val k = keyFor(it)
-                if (fullCache.get(k) == null && inFlightFull.add(k)) {
-                    viewerExec.execute {
-                        try {
-                            if (gen != viewerGen.get() || isScrubbing()) return@execute
-                            if (fullCache.get(k) != null) return@execute
-                            decodeItem(this, it)?.let { bmp -> fullCache.put(k, bmp) }
-                        } finally {
-                            inFlightFull.remove(k)
-                        }
+                val fullKey = decodeKeyFor(it, "full")
+                decodeKeyToItem[fullKey] = it
+                if (fullCache.get(fullKey) == null) {
+                    fullCoordinator.request(fullKey, viewerExec) { _ ->
+                        // キャッシュ書き込み済み。画面反映が必要な場合は該当購読者が行う
+                        if (gen != viewerGen.get()) return@request
                     }
                 }
             }
@@ -1767,9 +1920,8 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun prefetchMid(pos: Int, dir: Int, ahead: Int, behind: Int) {
         val d = if (dir == 0) 1 else dir
-        midGen.incrementAndGet()
-        midLifoQueue.clear()
-        val mGen = midGen.get()
+        val mGen = midGen.incrementAndGet()
+        prefetchMidQueue.clear()
         val maxStep = maxOf(ahead, behind)
         // Enqueue farthest steps first for LIFO so closest items execute first
         for (step in maxStep downTo 1) {
@@ -1777,12 +1929,12 @@ class ImageViewerActivity : AppCompatActivity() {
                 val bIdx = pos - step * d
                 if (bIdx in items.indices) {
                     val it = items[bIdx]
-                    val k = keyFor(it)
-                    if (midCache.get(k) == null && fullCache.get(k) == null) {
-                        midExec.execute {
-                            if (mGen != midGen.get()) return@execute
-                            if (midCache.get(k) != null || fullCache.get(k) != null) return@execute
-                            decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
+                    val midKey = decodeKeyFor(it, "mid")
+                    val fullKey = decodeKeyFor(it, "full")
+                    decodeKeyToItem[midKey] = it
+                    if (midCache.get(midKey) == null && fullCache.get(fullKey) == null) {
+                        midCoordinator.request(midKey, prefetchMidExec) { _ ->
+                            if (mGen != midGen.get()) return@request
                         }
                     }
                 }
@@ -1791,12 +1943,12 @@ class ImageViewerActivity : AppCompatActivity() {
                 val fIdx = pos + step * d
                 if (fIdx in items.indices) {
                     val it = items[fIdx]
-                    val k = keyFor(it)
-                    if (midCache.get(k) == null && fullCache.get(k) == null) {
-                        midExec.execute {
-                            if (mGen != midGen.get()) return@execute
-                            if (midCache.get(k) != null || fullCache.get(k) != null) return@execute
-                            decodeMid(this, it)?.let { bmp -> midCache.put(k, bmp) }
+                    val midKey = decodeKeyFor(it, "mid")
+                    val fullKey = decodeKeyFor(it, "full")
+                    decodeKeyToItem[midKey] = it
+                    if (midCache.get(midKey) == null && fullCache.get(fullKey) == null) {
+                        midCoordinator.request(midKey, prefetchMidExec) { _ ->
+                            if (mGen != midGen.get()) return@request
                         }
                     }
                 }
@@ -1967,38 +2119,46 @@ class ImageViewerActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: ViewerVH, position: Int) {
             val item = items[position]
-            val key = keyFor(item)
-            holder.img.tag = key
-            holder.img.resetZoom()
-            val cached = fullCache.get(key)
+            val itemKey = keyFor(item)
+            val fullKey = decodeKeyFor(item, "full")
+            val midKey = decodeKeyFor(item, "mid")
+            decodeKeyToItem[fullKey] = item
+            decodeKeyToItem[midKey] = item
+
+            val prevTag = holder.img.tag as? String
+            holder.img.tag = itemKey
+            if (prevTag != itemKey) {
+                holder.img.resetZoom()
+                holder.img.setTag(R.id.scrubPreview, itemKey)
+                holder.img.setTag(R.id.pager, ViewerQualityTier.NONE)
+            }
+            val cached = fullCache.get(fullKey)
             if (cached != null) {
-                holder.img.setImageBitmap(cached)
+                applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.FULL, cached)
                 return
             }
-            val midBmp = midCache.get(key)
-            val thumbBmp = midBmp ?: ThumbEngine.getCached(thumbKeyFor(item))
-            if (thumbBmp != null) {
-                holder.img.setImageBitmap(thumbBmp)
+            val midBmp = midCache.get(midKey)
+            if (midBmp != null) {
+                applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.MID, midBmp)
             } else {
-                holder.img.setImageDrawable(null)
+                val thumbBmp = ThumbEngine.getCached(thumbKeyFor(item))
+                if (thumbBmp != null) {
+                    applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.SQUARE, thumbBmp)
+                } else if (prevTag != itemKey) {
+                    holder.img.setImageDrawable(null)
+                }
             }
             if (isScrubbing()) return
 
-            val gen = viewerGen.get()
-            inFlightFull.add(key)
-            viewerExec.execute {
-                try {
-                    if (gen != viewerGen.get() || isScrubbing()) return@execute
-                    val bmp = fullCache.get(key) ?: decodeItem(this@ImageViewerActivity, item)?.also {
-                        fullCache.put(key, it)
-                    } ?: return@execute
-                    holder.img.post {
-                        if (gen == viewerGen.get() && holder.img.tag == key) {
-                            holder.img.setImageBitmap(bmp)
-                        }
+            val bindGen = viewerGen.get()
+            fullCoordinator.request(fullKey, viewerExec) { bmp ->
+                if (bmp == null) return@request
+                holder.img.post {
+                    if (isFinishing || isDestroyed) return@post
+                    // P0-3: bind世代ではなくキーと画質ランクで判定し、旧処理完了でも最新表示へ反映できるようにする
+                    if (holder.img.tag == itemKey && (bindGen == viewerGen.get() || currentPos == holder.bindingAdapterPosition)) {
+                        applyBitmapWithTier(holder.img, itemKey, ViewerQualityTier.FULL, bmp)
                     }
-                } finally {
-                    inFlightFull.remove(key)
                 }
             }
         }
