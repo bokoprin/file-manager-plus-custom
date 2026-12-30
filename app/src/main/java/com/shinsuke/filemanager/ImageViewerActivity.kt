@@ -179,11 +179,16 @@ class ImageViewerActivity : AppCompatActivity() {
     }
     private val prefetchMidExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, prefetchMidQueue)
     private val midGen = AtomicInteger(0)
-    // M-09: 上限付き LRU（大量画像往復で無制限増加しない）
+    // M-09 / M-R04: 上限付き LRU だが、未完了デコード（inFlight）が参照中のエントリは追い出さない
     private val decodeKeyToItem: MutableMap<String, ViewerItem> = java.util.Collections.synchronizedMap(
         object : LinkedHashMap<String, ViewerItem>(128, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ViewerItem>?): Boolean =
-                size > 512
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ViewerItem>?): Boolean {
+                if (size <= 512 || eldest == null) return false
+                val k = eldest.key
+                return !fullCoordinator.isInFlight(k) &&
+                    !midCoordinator.isInFlight(k) &&
+                    !fitCoordinator.isInFlight(k)
+            }
         }
     )
 
@@ -1273,13 +1278,10 @@ class ImageViewerActivity : AppCompatActivity() {
         pendingPreDrawView = holderImg
         vto.addOnPreDrawListener(listener)
         holderImg.invalidate()
-        // M-07: post即時解除だと PreDraw より先に消え得るため、数フレーム分の猶予後に再確認して解除する
+        // M-07 / M-R05: 数フレーム分の猶予後に必ず解除してプレビュー残留を防ぐ
         holderImg.postDelayed({
             if (pendingPreDrawDismiss === listener && scrubGeneration.get() == sGen && !isScrubbing()) {
-                val keyOk = expectedKey == null || !holderImg.isAttachedToWindow || holderImg.tag == expectedKey
-                if (keyOk) {
-                    dismissScrubPreview()
-                }
+                dismissScrubPreview()
             }
         }, 64L)
     }
@@ -1381,7 +1383,11 @@ class ImageViewerActivity : AppCompatActivity() {
                                         applyBitmapWithTier(nextVh.img, itemKey, ViewerQualityTier.FULL, bmp)
                                         dismissPreviewAfterHolderPreDraw(nextVh.img, sGen, itemKey)
                                     } else {
-                                        dismissScrubPreview()
+                                        pager.postDelayed({
+                                            if (scrubGeneration.get() == sGen && !isScrubbing()) {
+                                                dismissScrubPreview()
+                                            }
+                                        }, 32L)
                                     }
                                 }
                             }

@@ -291,7 +291,10 @@ class GlMediaGridView @JvmOverloads constructor(
     @Volatile private var isTouching = false
     @Volatile private var isExternalFast = false
     private val jobsExhausted = AtomicBoolean(false)
-    private val syncMissGeneration = AtomicInteger(0)
+    // M-R02: 全体クリアを避け、新たに保存成功したハッシュのみ syncMissSkip から解除する
+    private val syncSkipInvalidateQueue = ConcurrentLinkedQueue<Long>()
+    // H-R02: 両方の永続化に失敗した Bitmap を保持し、freeJobs 枯渇後・レイヤー追出後も GL へ再供給する
+    private val ramFallbackBitmaps = ConcurrentHashMap<Long, Bitmap>()
     private val fastBakeInFlight = AtomicBoolean(false)
     @Volatile private var frameBudgetNs = UPLOAD_BUDGET_NS
     private var isPinching = false
@@ -428,6 +431,15 @@ class GlMediaGridView @JvmOverloads constructor(
                         }
                     }
                 }
+                // H-R02: 永続化失敗時の RAM フォールバックタイルを freeJobs が空いたタイミングで再供給する
+                if (ramFallbackBitmaps.isNotEmpty() && glState == GlState.READY && attachGen.get() == myAttachGen) {
+                    val it = ramFallbackBitmaps.entries.iterator()
+                    while (it.hasNext() && glState == GlState.READY && glEpoch.get() == epoch) {
+                        val (fh, fBmp) = it.next()
+                        if (tier0Layers.contains(fh) || tier0Layers.isPending(fh)) continue
+                        if (!enqueueRamFallbackUpload(fh, fBmp, epoch, w.seq)) break
+                    }
+                }
                 if (needBuf.isNotEmpty() && w.gen == dataGen.get() && glState == GlState.READY && attachGen.get() == myAttachGen) {
                     enqueueMmapBatches(ULTRA_DIM, tier0Layers, needBuf, tmpLayers, epoch, w.seq)
                 }
@@ -440,7 +452,7 @@ class GlMediaGridView @JvmOverloads constructor(
                             val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                             val h = ThumbEngine.thumbHash(mode, item.row)
                             if (!tier0Layers.contains(h) && !tier1Layers.contains(h) && !failedHashes.contains(h) &&
-                                (FmCore.thumbCacheFlags(h) and 1) == 0
+                                !ramFallbackBitmaps.containsKey(h) && (FmCore.thumbCacheFlags(h) and 1) == 0
                             ) {
                                 targetRow = item.row
                                 break
@@ -453,15 +465,25 @@ class GlMediaGridView @JvmOverloads constructor(
                             ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row, allowDuringFastScroll = true) { saveFlags, fallbackBmp, discarded ->
                                 fastBakeInFlight.set(false)
                                 if (attachGen.get() != myAttachGen || dataGen.get() != genAtReq) return@decodeAndCacheForAtlas
-                                if (!discarded && (saveFlags and ThumbEngine.SAVE_ULTRA_OK) == 0) {
-                                    failedHashes.add(h)
-                                }
                                 if (fallbackBmp != null) {
-                                    enqueueRamFallbackUpload(h, fallbackBmp, epoch, w.seq)
-                                } else if ((saveFlags and ThumbEngine.SAVE_ULTRA_OK) != 0) {
-                                    syncMissGeneration.incrementAndGet()
-                                    requestRenderOnce()
-                                    signalLoader()
+                                    // H-R02: freeJobs 枯渇時も再供給できるよう先に保持（上限128）
+                                    if (ramFallbackBitmaps.size >= 128) {
+                                        val oldest = ramFallbackBitmaps.keys.firstOrNull()
+                                        if (oldest != null) ramFallbackBitmaps.remove(oldest)
+                                    }
+                                    ramFallbackBitmaps[h] = fallbackBmp
+                                    if (!enqueueRamFallbackUpload(h, fallbackBmp, epoch, w.seq)) {
+                                        signalLoader()
+                                    }
+                                } else {
+                                    if (!discarded && (saveFlags and ThumbEngine.SAVE_ULTRA_OK) == 0) {
+                                        failedHashes.add(h)
+                                    }
+                                    if ((saveFlags and ThumbEngine.SAVE_ULTRA_OK) != 0) {
+                                        syncSkipInvalidateQueue.offer(h)
+                                        requestRenderOnce()
+                                        signalLoader()
+                                    }
                                 }
                             }
                         } else {
@@ -491,7 +513,8 @@ class GlMediaGridView @JvmOverloads constructor(
                             val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                             val h = ThumbEngine.thumbHash(mode, item.row)
                             if (!tier1Layers.contains(h) && !tier1Layers.isPending(h) &&
-                                !failedHashes.contains(h) && !inFlightDecodes.containsKey(h)
+                                !failedHashes.contains(h) && !inFlightDecodes.containsKey(h) &&
+                                !ramFallbackBitmaps.containsKey(h)
                             ) {
                                 needDecodeBuf.add(item.row)
                                 if (needDecodeBuf.size >= budget) break
@@ -511,15 +534,22 @@ class GlMediaGridView @JvmOverloads constructor(
                             if (attachGen.get() != myAttachGen || dataGen.get() != genAtReq) {
                                 return@decodeAndCacheForAtlas
                             }
-                            if (!discarded && (saveFlags and ThumbEngine.SAVE_MICRO_OK) == 0 && !highSpeed) {
-                                // H-04: Micro 永続化失敗時は失敗集合へ登録し、無限再デコードを防止
-                                failedHashes.add(h)
-                            }
                             if (fallbackBmp != null) {
+                                if (ramFallbackBitmaps.size >= 128) {
+                                    val oldest = ramFallbackBitmaps.keys.firstOrNull()
+                                    if (oldest != null) ramFallbackBitmaps.remove(oldest)
+                                }
+                                ramFallbackBitmaps[h] = fallbackBmp
                                 enqueueRamFallbackUpload(h, fallbackBmp, epoch, w.seq)
-                            } else if (saveFlags != 0) {
-                                syncMissGeneration.incrementAndGet()
-                                requestRenderOnce()
+                            } else {
+                                if (!discarded && (saveFlags and ThumbEngine.SAVE_MICRO_OK) == 0 && !highSpeed) {
+                                    // H-04: Micro 永続化失敗時は失敗集合へ登録し、無限再デコードを防止
+                                    failedHashes.add(h)
+                                }
+                                if (saveFlags != 0) {
+                                    syncSkipInvalidateQueue.offer(h)
+                                    requestRenderOnce()
+                                }
                             }
                             val nDone = decodedSinceWake.incrementAndGet()
                             if (nDone >= 16 || inFlightDecodes.isEmpty()) {
@@ -545,38 +575,61 @@ class GlMediaGridView @JvmOverloads constructor(
         loaderThread = t
     }
 
-    private fun enqueueRamFallbackUpload(hash: Long, src: Bitmap, epoch: Int, seq: Int) {
-        if (src.isRecycled || src.width <= 0 || src.height <= 0 || glState != GlState.READY || glEpoch.get() != epoch) return
-        val job = freeJobs.poll() ?: return
+    private fun enqueueRamFallbackUpload(hash: Long, src: Bitmap, epoch: Int, seq: Int): Boolean {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0 || glState != GlState.READY || glEpoch.get() != epoch) {
+            return false
+        }
+        val job = freeJobs.poll() ?: run {
+            jobsExhausted.set(true)
+            return false
+        }
+        var reserved = 0
+        var enqueued = false
         try {
             val side = minOf(src.width, src.height)
             val sx = (src.width - side) / 2
             val sy = (src.height - side) / 2
             val bmp = Bitmap.createBitmap(ULTRA_DIM, ULTRA_DIM, Bitmap.Config.RGB_565)
-            val c = Canvas(bmp)
-            c.drawColor(Color.BLACK)
-            c.drawBitmap(src, Rect(sx, sy, sx + side, sy + side), Rect(0, 0, ULTRA_DIM, ULTRA_DIM), null)
-            job.hashes[0] = hash
-            job.hitMask[0] = 1
-            job.buf.clear()
-            bmp.copyPixelsToBuffer(job.buf)
-            bmp.recycle()
+            try {
+                val c = Canvas(bmp)
+                c.drawColor(Color.BLACK)
+                c.drawBitmap(src, Rect(sx, sy, sx + side, sy + side), Rect(0, 0, ULTRA_DIM, ULTRA_DIM), null)
+                job.hashes[0] = hash
+                job.hitMask[0] = 1
+                job.buf.clear()
+                bmp.copyPixelsToBuffer(job.buf)
+            } finally {
+                bmp.recycle()
+            }
             val tmp = IntArray(1)
-            val reserved = tier0Layers.reserveAndMarkPending(epoch, job.hashes, job.hitMask, 1, job.layers, tmp)
+            reserved = tier0Layers.reserveAndMarkPending(epoch, job.hashes, job.hitMask, 1, job.layers, tmp)
             if (reserved <= 0) {
                 freeJobs.offer(job)
-                return
+                return false
             }
             job.tileDim = ULTRA_DIM
             job.count = 1
             job.nextIndex = 0
             job.epoch = epoch
             job.seq = seq
-            uploadQueue.offer(job)
-            requestRenderOnce()
+            enqueued = uploadQueue.offer(job)
+            if (!enqueued) {
+                tier0Layers.releaseLayers(epoch, job.hashes, job.layers, 0, 1)
+                freeJobs.offer(job)
+                return false
+            }
         } catch (_: Throwable) {
-            freeJobs.offer(job)
+            // M-R03: 未投入時のみ予約レイヤー解放＆ジョブ返却を行い、二重管理を防止
+            if (!enqueued) {
+                if (reserved > 0) {
+                    tier0Layers.releaseLayers(epoch, job.hashes, job.layers, 0, 1)
+                }
+                freeJobs.offer(job)
+                return false
+            }
         }
+        requestRenderOnce()
+        return true
     }
 
     private fun enqueueMmapBatches(
@@ -653,7 +706,6 @@ class GlMediaGridView @JvmOverloads constructor(
         private val syncTmpLayers = IntArray(SYNC_CHUNK)
         // M-02: 直近で mmap ミスと判明したハッシュを一時スキップし、後続の生成済みタイルを飢餓にしない
         private val syncMissSkip = HashMap<Long, Long>(256)
-        private var lastSyncMissGen = 0
         private var lastSyncDataGen = -1
         private val syncBuf: ByteBuffer = ByteBuffer
             .allocateDirect(SYNC_BATCH_MAX * ULTRA_DIM * ULTRA_DIM * 2)
@@ -1019,13 +1071,19 @@ class GlMediaGridView @JvmOverloads constructor(
 
             // 1. Synchronous fast-path: chunked mmap read + batched upload under unified frame budget
             val curDataGen = dataGen.get()
-            val curMissGen = syncMissGeneration.get()
-            if (curDataGen != lastSyncDataGen || curMissGen != lastSyncMissGen) {
+            if (curDataGen != lastSyncDataGen) {
                 syncMissSkip.clear()
+                syncSkipInvalidateQueue.clear()
                 lastSyncDataGen = curDataGen
-                lastSyncMissGen = curMissGen
-            } else if (syncMissSkip.size > 1024) {
-                syncMissSkip.clear()
+            } else {
+                // M-R02: 生成成功したハッシュだけ個別にスキップ解除する
+                while (true) {
+                    val hDone = syncSkipInvalidateQueue.poll() ?: break
+                    syncMissSkip.remove(hDone)
+                }
+                if (syncMissSkip.size > 1024) {
+                    syncMissSkip.clear()
+                }
             }
             if (cs > 0f && lastRow >= firstRow) {
                 var needSync = 0
@@ -1373,6 +1431,8 @@ class GlMediaGridView @JvmOverloads constructor(
         dataGen.incrementAndGet()
         inFlightDecodes.clear()
         failedHashes.clear()
+        ramFallbackBitmaps.clear()
+        syncSkipInvalidateQueue.clear()
         scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
         updateVisibleWindow()
         requestRender()
@@ -1532,12 +1592,7 @@ class GlMediaGridView @JvmOverloads constructor(
     }
 
     private fun updateFrameBudget() {
-        val hz = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            display?.refreshRate ?: 60f
-        } else {
-            @Suppress("DEPRECATION")
-            display?.refreshRate ?: 60f
-        }.coerceIn(30f, 240f)
+        val hz = (display?.refreshRate ?: 60f).coerceIn(30f, 240f)
         // リフレッシュ周期の約 65% を同期＋背景アップロード合算予算に割り当て（120Hz≈5.4ms, 60Hzは上限10ms）
         frameBudgetNs = ((1_000_000_000.0 / hz) * 0.65).toLong().coerceIn(3_000_000L, 10_000_000L)
     }
@@ -1563,6 +1618,8 @@ class GlMediaGridView @JvmOverloads constructor(
         wakeScheduled.set(false)
         decodedSinceWake.set(0)
         inFlightDecodes.clear()
+        ramFallbackBitmaps.clear()
+        syncSkipInvalidateQueue.clear()
         setHighSpeedMode(false)
         wakeSem.release()
         loaderThread?.interrupt()

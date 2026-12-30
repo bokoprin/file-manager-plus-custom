@@ -136,9 +136,32 @@ internal class CoalescedDecodeCoordinator<T : Any>(
                     val savedSubs = synchronized(existing.subLock) {
                         ArrayList(existing.subscribers).also { existing.subscribers.clear() }
                     }
-                    inFlight.remove(key, existing)
+                    // H-R01: remove -> request の非原子ウィンドウを避け、replace で原子的に昇格エントリへ置換する
+                    val token = tokenSeq.incrementAndGet()
+                    val promoted = Entry<T>(key, token, priorityQueue)
+                    promoted.subscribers.addAll(savedSubs)
+                    if (subscriber != null) {
+                        promoted.subscribers.add(subscriber)
+                    }
+                    val task = Runnable { executeEntry(promoted) }
+                    promoted.runnable = task
+                    val replaced = inFlight.replace(key, existing, promoted)
                     existing.runnable?.let { existing.queue?.remove(it) }
-                    return request(key, priorityExecutor, priorityQueue, savedSubs, subscriber)
+                    if (replaced) {
+                        try {
+                            priorityExecutor.execute(task)
+                        } catch (_: Throwable) {
+                            promoted.state.set(State.CANCELLED)
+                            inFlight.remove(key, promoted)
+                            synchronized(promoted.subLock) {
+                                promoted.subscribers.clear()
+                            }
+                            return false
+                        }
+                        return true
+                    }
+                    // 別スレッドが先に置換/削除した場合は再ループして現在の状態と優先キュー所属を再確認
+                    continue
                 }
                 if (subscriber == null) return false
                 val added = synchronized(existing.subLock) {

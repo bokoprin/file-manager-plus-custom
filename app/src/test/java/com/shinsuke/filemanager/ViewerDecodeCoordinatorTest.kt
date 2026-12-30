@@ -279,4 +279,60 @@ class ViewerDecodeCoordinatorTest {
             priorityExec.shutdownNow()
         }
     }
+
+    @Test
+    fun hR01_concurrentPromoteAndPrefetch_neverDropsCurrentSubscriber() {
+        val rounds = 200
+        val prefetchQueue = LinkedBlockingDeque<Runnable>()
+        val prefetchExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, prefetchQueue)
+        val priorityQueue = LinkedBlockingDeque<Runnable>()
+        val priorityExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, priorityQueue)
+
+        try {
+            repeat(rounds) { i ->
+                val key = "race-$i"
+                val gate = CountDownLatch(1)
+                val workerReady = CountDownLatch(1)
+                val currentDone = CountDownLatch(1)
+                val currentVal = AtomicReference<String?>(null)
+
+                val coord = CoalescedDecodeCoordinator<String>(
+                    decode = { k ->
+                        if (k == "block-$i") {
+                            workerReady.countDown()
+                            gate.await(2, TimeUnit.SECONDS)
+                        }
+                        "ok:$k"
+                    },
+                    onCacheWrite = { _, _ -> }
+                )
+
+                coord.request("block-$i", prefetchExec, prefetchQueue, subscriber = null)
+                assertTrue(workerReady.await(2, TimeUnit.SECONDS))
+                coord.request(key, prefetchExec, prefetchQueue, subscriber = null)
+
+                val raceThread = Thread {
+                    coord.request(key, prefetchExec, prefetchQueue, subscriber = null)
+                }
+                raceThread.start()
+                coord.requestOrPromote(key, priorityExec, priorityQueue) { res ->
+                    currentVal.set(res)
+                    currentDone.countDown()
+                }
+                raceThread.join(2000)
+
+                assertTrue("Round $i: promoted request must complete even with concurrent prefetch", currentDone.await(3, TimeUnit.SECONDS))
+                assertEquals("ok:$key", currentVal.get())
+                gate.countDown()
+                val deadline = System.currentTimeMillis() + 2000L
+                while (coord.inFlightCount() > 0 && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(5)
+                }
+                assertEquals("Round $i: inFlight must drain to 0", 0, coord.inFlightCount())
+            }
+        } finally {
+            prefetchExec.shutdownNow()
+            priorityExec.shutdownNow()
+        }
+    }
 }
