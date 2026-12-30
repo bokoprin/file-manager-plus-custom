@@ -168,4 +168,115 @@ class ViewerDecodeCoordinatorTest {
             ViewerDisplayGuard.shouldApply("k1", ViewerQualityTier.FULL, "k2", ViewerQualityTier.FIT_THUMB)
         )
     }
+
+    @Test
+    fun h01_sameKeyInClearedPrefetchQueue_reRequestedAsCurrent_completesAndCleansInFlight() {
+        val gate = CountDownLatch(1)
+        val firstWorkerStarted = CountDownLatch(1)
+        val targetDone = CountDownLatch(1)
+        val targetResult = AtomicReference<String?>(null)
+        val decodeCount = AtomicInteger(0)
+
+        val prefetchQueue = LinkedBlockingDeque<Runnable>()
+        val prefetchExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, prefetchQueue)
+        val currentQueue = LinkedBlockingDeque<Runnable>()
+        val currentExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, currentQueue)
+
+        val coord = CoalescedDecodeCoordinator<String>(
+            decode = { key ->
+                decodeCount.incrementAndGet()
+                if (key == "blocker") {
+                    firstWorkerStarted.countDown()
+                    gate.await(5, TimeUnit.SECONDS)
+                }
+                "mid:$key"
+            },
+            onCacheWrite = { _, _ -> }
+        )
+
+        try {
+            // 1. ワーカーを塞ぐ
+            coord.request("blocker", prefetchExec, prefetchQueue) {}
+            assertTrue(firstWorkerStarted.await(5, TimeUnit.SECONDS))
+
+            // 2. targetKey を先読みキューで待機させる
+            assertTrue(coord.request("target", prefetchExec, prefetchQueue, subscriber = null))
+            assertTrue(coord.isInFlight("target"))
+
+            // 3. 一体キャンセル（生 clear() の代替）を実行
+            val cancelled = coord.cancelAllQueued(onlyQueue = prefetchQueue)
+            assertEquals(1, cancelled)
+            assertFalse("Cancelled queued entry must be removed from inFlight", coord.isInFlight("target"))
+
+            // 4. 同じ targetKey を現在位置として再要求すると確実に完了し inFlightCount==0 になる
+            assertTrue(coord.requestOrPromote("target", currentExec, currentQueue) { res ->
+                targetResult.set(res)
+                targetDone.countDown()
+            })
+            assertTrue(targetDone.await(5, TimeUnit.SECONDS))
+            assertEquals("mid:target", targetResult.get())
+
+            gate.countDown()
+            // blocker の完了待ち
+            val deadline = System.currentTimeMillis() + 3000L
+            while (coord.inFlightCount() > 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10)
+            }
+            assertEquals(0, coord.inFlightCount())
+        } finally {
+            gate.countDown()
+            prefetchExec.shutdownNow()
+            currentExec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun h01_requestOrPromote_movesQueuedPrefetchToPriorityExecutorAndKeepsSubscribers() {
+        val gate = CountDownLatch(1)
+        val firstWorkerStarted = CountDownLatch(1)
+        val prefetchSubDone = CountDownLatch(1)
+        val prioritySubDone = CountDownLatch(1)
+        val prefetchResult = AtomicReference<String?>(null)
+        val priorityResult = AtomicReference<String?>(null)
+
+        val prefetchQueue = LinkedBlockingDeque<Runnable>()
+        val prefetchExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, prefetchQueue)
+        val priorityQueue = LinkedBlockingDeque<Runnable>()
+        val priorityExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, priorityQueue)
+
+        val coord = CoalescedDecodeCoordinator<String>(
+            decode = { key ->
+                if (key == "blocker") {
+                    firstWorkerStarted.countDown()
+                    gate.await(5, TimeUnit.SECONDS)
+                }
+                "val:$key"
+            },
+            onCacheWrite = { _, _ -> }
+        )
+
+        try {
+            coord.request("blocker", prefetchExec, prefetchQueue) {}
+            assertTrue(firstWorkerStarted.await(5, TimeUnit.SECONDS))
+
+            // 先読みキュー上で待機中の target に購読者を追加
+            coord.request("target", prefetchExec, prefetchQueue) { res ->
+                prefetchResult.set(res)
+                prefetchSubDone.countDown()
+            }
+            // blocker が止まったままでも priorityExec へ昇格して即完了することを確認
+            coord.requestOrPromote("target", priorityExec, priorityQueue) { res ->
+                priorityResult.set(res)
+                prioritySubDone.countDown()
+            }
+            assertTrue("Promoted request must complete even while prefetch worker is blocked", prioritySubDone.await(5, TimeUnit.SECONDS))
+            assertTrue("Original subscriber must also be notified after promotion", prefetchSubDone.await(5, TimeUnit.SECONDS))
+            assertEquals("val:target", priorityResult.get())
+            assertEquals("val:target", prefetchResult.get())
+        } finally {
+            gate.countDown()
+            prefetchExec.shutdownNow()
+            priorityExec.shutdownNow()
+        }
+    }
 }

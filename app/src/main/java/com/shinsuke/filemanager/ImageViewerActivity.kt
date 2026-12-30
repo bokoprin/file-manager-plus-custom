@@ -166,7 +166,8 @@ class ImageViewerActivity : AppCompatActivity() {
     private val viewerExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, viewerLifoQueue)
     private val viewerGen = AtomicInteger(0)
 
-    private val currentMidExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, LinkedBlockingDeque())
+    private val currentMidQueue = LinkedBlockingDeque<Runnable>()
+    private val currentMidExec = ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, currentMidQueue)
     private val currentMidSlot = LatestSlotExecutor(currentMidExec)
     private val prefetchMidQueue = object : LinkedBlockingDeque<Runnable>() {
         override fun offer(e: Runnable): Boolean = super.offerFirst(e)
@@ -178,7 +179,13 @@ class ImageViewerActivity : AppCompatActivity() {
     }
     private val prefetchMidExec = ThreadPoolExecutor(3, 3, 30L, TimeUnit.SECONDS, prefetchMidQueue)
     private val midGen = AtomicInteger(0)
-    private val decodeKeyToItem = ConcurrentHashMap<String, ViewerItem>()
+    // M-09: 上限付き LRU（大量画像往復で無制限増加しない）
+    private val decodeKeyToItem: MutableMap<String, ViewerItem> = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, ViewerItem>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ViewerItem>?): Boolean =
+                size > 512
+        }
+    )
 
     private val fullCache = object : LruCache<String, Bitmap>(40 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -189,17 +196,15 @@ class ImageViewerActivity : AppCompatActivity() {
     private val fitCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
-    private val fitExec = ThreadPoolExecutor(
-        2, 2, 30L, TimeUnit.SECONDS,
-        object : LinkedBlockingDeque<Runnable>() {
-            override fun offer(e: Runnable): Boolean = super.offerFirst(e)
-            override fun offer(e: Runnable, timeout: Long, unit: TimeUnit): Boolean =
-                super.offerFirst(e, timeout, unit)
-            override fun take(): Runnable = super.takeFirst()
-            override fun poll(): Runnable? = super.pollFirst()
-            override fun poll(timeout: Long, unit: TimeUnit): Runnable? = super.pollFirst(timeout, unit)
-        }
-    )
+    private val fitQueue = object : LinkedBlockingDeque<Runnable>() {
+        override fun offer(e: Runnable): Boolean = super.offerFirst(e)
+        override fun offer(e: Runnable, timeout: Long, unit: TimeUnit): Boolean =
+            super.offerFirst(e, timeout, unit)
+        override fun take(): Runnable = super.takeFirst()
+        override fun poll(): Runnable? = super.pollFirst()
+        override fun poll(timeout: Long, unit: TimeUnit): Runnable? = super.pollFirst(timeout, unit)
+    }
+    private val fitExec = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, fitQueue)
     private lateinit var scrubPredictor: ScrubPredictor
     private val prepLatencyTracker = PrepLatencyTracker(64)
     private var framePeriodSec = 1f / 60f
@@ -283,13 +288,7 @@ class ImageViewerActivity : AppCompatActivity() {
             return
         }
         scrubPredictor = ScrubPredictor(items.size)
-        val hz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display?.refreshRate ?: 60f
-        } else {
-            @Suppress("DEPRECATION")
-            windowManager.defaultDisplay.refreshRate
-        }
-        framePeriodSec = (1f / hz.coerceIn(30f, 240f))
+        refreshFramePeriod()
         val restoredPos = savedInstanceState?.getInt("viewer_pos", ViewerSession.startIndex) ?: ViewerSession.startIndex
         currentPos = restoredPos.coerceIn(0, items.size - 1)
 
@@ -690,6 +689,33 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshFramePeriod() {
+        val hz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.refreshRate ?: 60f
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.refreshRate
+        }
+        framePeriodSec = 1f / hz.coerceIn(30f, 240f)
+    }
+
+    private fun flushPendingScrubFrame() {
+        val pos = pendingScrubPos
+        if (pos == RecyclerView.NO_POSITION || pos !in items.indices) return
+        val fromStrip = pendingScrubFromStrip
+        pendingScrubPos = RecyclerView.NO_POSITION
+        pendingScrubPosF = Float.NaN
+        if (pos != currentPos) {
+            val old = currentPos
+            lastDir = if (pos > old) 1 else -1
+            currentPos = pos
+            if (fromStrip) {
+                thumbAdapter.notifyItemChanged(old, PAYLOAD_STATE)
+                thumbAdapter.notifyItemChanged(pos, PAYLOAD_STATE)
+            }
+        }
+    }
+
     private fun scheduleScrubFrame(posF: Float, pos: Int, fromStrip: Boolean) {
         pendingScrubPosF = posF
         pendingScrubPos = pos
@@ -1064,6 +1090,11 @@ class ImageViewerActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshFramePeriod()
+    }
+
     override fun onDestroy() {
         wallpaperDialog?.dismiss()
         wallpaperDialog = null
@@ -1079,9 +1110,10 @@ class ImageViewerActivity : AppCompatActivity() {
         stripVelocityTracker?.recycle()
         stripVelocityTracker = null
         dismissScrubPreview()
-        clearFullDecodeQueue()
+        clearFullDecodeQueue(protectCurrent = false)
         midGen.incrementAndGet()
-        prefetchMidQueue.clear()
+        midCoordinator.cancelAllQueued()
+        fitCoordinator.cancelAllQueued()
         viewerExec.shutdownNow()
         currentMidExec.shutdownNow()
         prefetchMidExec.shutdownNow()
@@ -1107,9 +1139,14 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun clearFullDecodeQueue() {
+    private fun clearFullDecodeQueue(protectCurrent: Boolean = true) {
         viewerGen.incrementAndGet()
-        viewerLifoQueue.clear()
+        val protected = if (protectCurrent) {
+            items.getOrNull(currentPos)?.let { setOf(decodeKeyFor(it, "full")) } ?: emptySet()
+        } else {
+            emptySet()
+        }
+        fullCoordinator.cancelAllQueued(protectedKeys = protected, onlyQueue = viewerLifoQueue)
     }
 
     private fun dismissScrubPreview() {
@@ -1185,7 +1222,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 }
             }
             // 非同期で全体像 FIT_THUMB を先に準備する（正方形の代用を長引かせない）
-            fitCoordinator.request(fitKey, fitExec) { fitBmp ->
+            fitCoordinator.request(fitKey, fitExec, fitQueue) { fitBmp ->
                 if (fitBmp == null) return@request
                 runOnUiThread {
                     if (scrubGeneration.get() == sGen && isScrubbing() && !isFinishing && !isDestroyed) {
@@ -1195,11 +1232,11 @@ class ImageViewerActivity : AppCompatActivity() {
                 }
             }
         }
-        // P0-2: 現在要求を最新1件の専用枠に置き、先読み更新（prefetchMidQueue.clear）で消されないようにする
+        // P0-2 / H-01: 現在要求を最新1件の専用枠に置き、先読みキューにあれば昇格させる
         currentMidSlot.submit {
             if (scrubGeneration.get() != sGen || isFinishing || isDestroyed) return@submit
-            midCoordinator.request(midKey, currentMidExec) { bmp ->
-                if (bmp == null) return@request
+            midCoordinator.requestOrPromote(midKey, currentMidExec, currentMidQueue) { bmp ->
+                if (bmp == null) return@requestOrPromote
                 runOnUiThread {
                     if (scrubGeneration.get() == sGen && isScrubbing() && !isFinishing && !isDestroyed) {
                         scrubPreview.tag = null
@@ -1210,7 +1247,7 @@ class ImageViewerActivity : AppCompatActivity() {
         }
     }
 
-    private fun dismissPreviewAfterHolderPreDraw(holderImg: View, sGen: Long) {
+    private fun dismissPreviewAfterHolderPreDraw(holderImg: View, sGen: Long, expectedKey: String? = null) {
         clearPendingPreDrawDismiss()
         val vto = holderImg.viewTreeObserver
         if (!vto.isAlive) {
@@ -1236,12 +1273,15 @@ class ImageViewerActivity : AppCompatActivity() {
         pendingPreDrawView = holderImg
         vto.addOnPreDrawListener(listener)
         holderImg.invalidate()
-        // 不可視等で onPreDraw が走らないケースの安全フォールバック
-        holderImg.post {
+        // M-07: post即時解除だと PreDraw より先に消え得るため、数フレーム分の猶予後に再確認して解除する
+        holderImg.postDelayed({
             if (pendingPreDrawDismiss === listener && scrubGeneration.get() == sGen && !isScrubbing()) {
-                dismissScrubPreview()
+                val keyOk = expectedKey == null || !holderImg.isAttachedToWindow || holderImg.tag == expectedKey
+                if (keyOk) {
+                    dismissScrubPreview()
+                }
             }
-        }
+        }, 64L)
     }
 
     private fun ensureCurrentFull(pos: Int) {
@@ -1258,7 +1298,7 @@ class ImageViewerActivity : AppCompatActivity() {
             return
         }
         val reqGen = viewerGen.get()
-        fullCoordinator.request(fullKey, viewerExec) { bmp ->
+        fullCoordinator.request(fullKey, viewerExec, viewerLifoQueue) { bmp ->
             runOnUiThread {
                 if (isFinishing || isDestroyed || currentPos != pos) return@runOnUiThread
                 val curHolder = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
@@ -1273,8 +1313,10 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     private fun finishScrub() {
+        // H-02: postOnAnimation で予約された最終 MOVE 位置を破棄せずに同期反映してからキャンセルする
+        flushPendingScrubFrame()
         cancelPendingScrubFrame()
-        clearFullDecodeQueue()
+        clearFullDecodeQueue(protectCurrent = true)
         val pos = currentPos
         if (scrubInitialPos != RecyclerView.NO_POSITION) {
             if (scrubInitialPos != pos && scrubInitialPos in items.indices) {
@@ -1298,7 +1340,7 @@ class ImageViewerActivity : AppCompatActivity() {
                 val vh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
                 if (vh != null && vh.img.tag == itemKey) {
                     applyBitmapWithTier(vh.img, itemKey, ViewerQualityTier.FULL, cached)
-                    dismissPreviewAfterHolderPreDraw(vh.img, sGen)
+                    dismissPreviewAfterHolderPreDraw(vh.img, sGen, itemKey)
                 } else {
                     adapter.notifyItemChanged(pos)
                     pager.post {
@@ -1306,14 +1348,18 @@ class ImageViewerActivity : AppCompatActivity() {
                         val nextVh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
                         if (nextVh != null && nextVh.img.tag == itemKey) {
                             applyBitmapWithTier(nextVh.img, itemKey, ViewerQualityTier.FULL, cached)
-                            dismissPreviewAfterHolderPreDraw(nextVh.img, sGen)
+                            dismissPreviewAfterHolderPreDraw(nextVh.img, sGen, itemKey)
                         } else {
-                            dismissScrubPreview()
+                            pager.postDelayed({
+                                if (scrubGeneration.get() == sGen && !isScrubbing()) {
+                                    dismissScrubPreview()
+                                }
+                            }, 32L)
                         }
                     }
                 }
             } else {
-                fullCoordinator.request(fullKey, viewerExec) { bmp ->
+                fullCoordinator.request(fullKey, viewerExec, viewerLifoQueue) { bmp ->
                     runOnUiThread {
                         if (scrubGeneration.get() != sGen || isScrubbing() || currentPos != pos ||
                             isFinishing || isDestroyed
@@ -1325,11 +1371,16 @@ class ImageViewerActivity : AppCompatActivity() {
                             val vh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
                             if (vh != null && vh.img.tag == itemKey) {
                                 applyBitmapWithTier(vh.img, itemKey, ViewerQualityTier.FULL, bmp)
-                                dismissPreviewAfterHolderPreDraw(vh.img, sGen)
+                                dismissPreviewAfterHolderPreDraw(vh.img, sGen, itemKey)
                             } else {
                                 adapter.notifyItemChanged(pos)
                                 pager.post {
-                                    if (scrubGeneration.get() == sGen && !isScrubbing()) {
+                                    if (scrubGeneration.get() != sGen || isScrubbing()) return@post
+                                    val nextVh = pager.findViewHolderForAdapterPosition(pos) as? ViewerVH
+                                    if (nextVh != null && nextVh.img.tag == itemKey) {
+                                        applyBitmapWithTier(nextVh.img, itemKey, ViewerQualityTier.FULL, bmp)
+                                        dismissPreviewAfterHolderPreDraw(nextVh.img, sGen, itemKey)
+                                    } else {
                                         dismissScrubPreview()
                                     }
                                 }
@@ -1466,6 +1517,7 @@ class ImageViewerActivity : AppCompatActivity() {
             finish()
             return
         }
+        scrubPredictor.updateMaxItems(items.size)
         currentPos = if (prevKey != null && prevKey !in deletedKeys) {
             items.indexOfFirst { keyFor(it) == prevKey }.takeIf { it >= 0 }
                 ?: prevPos.coerceIn(0, items.lastIndex)
@@ -2011,7 +2063,7 @@ class ImageViewerActivity : AppCompatActivity() {
             if (fitCache.get(fk) == null && midCache.get(decodeKeyFor(it, "mid")) == null &&
                 fullCache.get(decodeKeyFor(it, "full")) == null
             ) {
-                fitCoordinator.request(fk, fitExec) { _ -> }
+                fitCoordinator.request(fk, fitExec, fitQueue, subscriber = null)
             }
         }
         // 窓の差分だけ未着手の古い予測をキャンセル（現在位置は保護）
@@ -2026,23 +2078,41 @@ class ImageViewerActivity : AppCompatActivity() {
     }
 
     private fun prefetchMidPredicted(predicted: List<Int>, curPos: Int, dir: Int, highSpeed: Boolean) {
-        val mGen = midGen.incrementAndGet()
+        midGen.incrementAndGet()
         if (highSpeed) {
-            // 高速時は予測先・減速先のみ少数に絞る（毎回の全消去は最小化）
+            // 高速時は予測先・減速先のみ少数に絞り、それ以外の未着手先読みをキャンセル・除去する
             val targets = predicted.take(6).filter { it != curPos }
+            val keepKeys = HashSet<String>(targets.size + 1)
+            items.getOrNull(curPos)?.let { keepKeys.add(decodeKeyFor(it, "mid")) }
+            for (idx in targets) {
+                items.getOrNull(idx)?.let { keepKeys.add(decodeKeyFor(it, "mid")) }
+            }
+            midCoordinator.cancelAllQueued(protectedKeys = keepKeys, onlyQueue = prefetchMidQueue)
             for (idx in targets.asReversed()) {
                 val it = items.getOrNull(idx) ?: continue
                 val midKey = decodeKeyFor(it, "mid")
                 val fullKey = decodeKeyFor(it, "full")
                 decodeKeyToItem[midKey] = it
                 if (midCache.get(midKey) == null && fullCache.get(fullKey) == null) {
-                    midCoordinator.request(midKey, prefetchMidExec) { _ ->
-                        if (mGen != midGen.get()) return@request
-                    }
+                    midCoordinator.request(midKey, prefetchMidExec, prefetchMidQueue, subscriber = null)
                 }
             }
         } else {
             prefetchMid(curPos, dir, 12, 4)
+        }
+    }
+
+    private fun downscaleToMaxLong(src: Bitmap, maxLong: Int): Bitmap {
+        val oLong = maxOf(src.width, src.height)
+        return if (oLong > (maxLong * 3) / 2) {
+            val s = maxLong.toFloat() / oLong.toFloat()
+            val tw = (src.width * s).toInt().coerceAtLeast(1)
+            val th = (src.height * s).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(src, tw, th, true).also {
+                if (it !== src) src.recycle()
+            }
+        } else {
+            src
         }
     }
 
@@ -2064,15 +2134,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     }
                     BitmapFactory.decodeFile(path, opts)?.let { raw ->
                         val oriented = ThumbEngine.applyExifIfNeeded(path, raw)
-                        val oLong = maxOf(oriented.width, oriented.height)
-                        return if (oLong > (maxLong * 3) / 2) {
-                            val s = maxLong.toFloat() / oLong.toFloat()
-                            val tw = (oriented.width * s).toInt().coerceAtLeast(1)
-                            val th = (oriented.height * s).toInt().coerceAtLeast(1)
-                            Bitmap.createScaledBitmap(oriented, tw, th, true).also {
-                                if (it !== oriented) oriented.recycle()
-                            }
-                        } else oriented
+                        return downscaleToMaxLong(oriented, maxLong)
                     }
                 }
             } catch (_: Throwable) {
@@ -2089,13 +2151,16 @@ class ImageViewerActivity : AppCompatActivity() {
                     sample *= 2
                 }
             }
-            ctx.contentResolver.openInputStream(uri)?.use {
+            val raw = ctx.contentResolver.openInputStream(uri)?.use {
                 val opts = BitmapFactory.Options().apply {
                     inSampleSize = sample
                     inPreferredConfig = Bitmap.Config.RGB_565
                 }
                 BitmapFactory.decodeStream(it, null, opts)
-            }
+            } ?: return null
+            // M-08: URI 経路でも EXIF 回転・反転と縮小上限を適用
+            val oriented = ThumbEngine.applyExifFromUri(ctx, uri, raw)
+            downscaleToMaxLong(oriented, maxLong)
         } catch (_: Throwable) {
             null
         }
@@ -2112,18 +2177,14 @@ class ImageViewerActivity : AppCompatActivity() {
         val d = if (dir == 0) 1 else dir
         // LIFO queue: enqueue farthest first so nearest (+d, -d) is executed first
         val fullIndices = listOf(pos + 3 * d, pos - 2 * d, pos + 2 * d, pos - d, pos + d)
-        if (clearQueue) clearFullDecodeQueue()
-        val gen = viewerGen.get()
+        if (clearQueue) clearFullDecodeQueue(protectCurrent = true)
         for (idx in fullIndices) {
             if (idx in items.indices) {
                 val it = items[idx]
                 val fullKey = decodeKeyFor(it, "full")
                 decodeKeyToItem[fullKey] = it
                 if (fullCache.get(fullKey) == null) {
-                    fullCoordinator.request(fullKey, viewerExec) { _ ->
-                        // キャッシュ書き込み済み。画面反映が必要な場合は該当購読者が行う
-                        if (gen != viewerGen.get()) return@request
-                    }
+                    fullCoordinator.request(fullKey, viewerExec, viewerLifoQueue, subscriber = null)
                 }
             }
         }
@@ -2138,8 +2199,11 @@ class ImageViewerActivity : AppCompatActivity() {
 
     private fun prefetchMid(pos: Int, dir: Int, ahead: Int, behind: Int) {
         val d = if (dir == 0) 1 else dir
-        val mGen = midGen.incrementAndGet()
-        prefetchMidQueue.clear()
+        midGen.incrementAndGet()
+        val curMidKey = items.getOrNull(pos)?.let { decodeKeyFor(it, "mid") }
+        val protected = if (curMidKey != null) setOf(curMidKey) else emptySet()
+        // H-01: 生の prefetchMidQueue.clear() を廃止し、inFlight と実キューを一体キャンセル
+        midCoordinator.cancelAllQueued(protectedKeys = protected, onlyQueue = prefetchMidQueue)
         val maxStep = maxOf(ahead, behind)
         // Enqueue farthest steps first for LIFO so closest items execute first
         for (step in maxStep downTo 1) {
@@ -2151,9 +2215,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     val fullKey = decodeKeyFor(it, "full")
                     decodeKeyToItem[midKey] = it
                     if (midCache.get(midKey) == null && fullCache.get(fullKey) == null) {
-                        midCoordinator.request(midKey, prefetchMidExec) { _ ->
-                            if (mGen != midGen.get()) return@request
-                        }
+                        midCoordinator.request(midKey, prefetchMidExec, prefetchMidQueue, subscriber = null)
                     }
                 }
             }
@@ -2165,9 +2227,7 @@ class ImageViewerActivity : AppCompatActivity() {
                     val fullKey = decodeKeyFor(it, "full")
                     decodeKeyToItem[midKey] = it
                     if (midCache.get(midKey) == null && fullCache.get(fullKey) == null) {
-                        midCoordinator.request(midKey, prefetchMidExec) { _ ->
-                            if (mGen != midGen.get()) return@request
-                        }
+                        midCoordinator.request(midKey, prefetchMidExec, prefetchMidQueue, subscriber = null)
                     }
                 }
             }
@@ -2383,7 +2443,7 @@ class ImageViewerActivity : AppCompatActivity() {
             if (isScrubbing()) return
 
             val bindGen = viewerGen.get()
-            fullCoordinator.request(fullKey, viewerExec) { bmp ->
+            fullCoordinator.request(fullKey, viewerExec, viewerLifoQueue) { bmp ->
                 if (bmp == null) return@request
                 holder.img.post {
                     if (isFinishing || isDestroyed) return@post

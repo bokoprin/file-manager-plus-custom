@@ -9,12 +9,16 @@ import kotlin.math.roundToInt
  * 現在・次1/2/3フレーム・準備完了予想時・予測停止位置の順に重複なし候補を返す。
  */
 internal class ScrubPredictor(
-    private val maxItems: Int
+    @Volatile private var maxItems: Int
 ) {
     private var lastPosF = Float.NaN
     private var lastTimeNs = 0L
     private var smoothedVel = 0f // items / sec
     private var lastDir = 0
+
+    fun updateMaxItems(count: Int) {
+        maxItems = count.coerceAtLeast(0)
+    }
 
     fun reset() {
         lastPosF = Float.NaN
