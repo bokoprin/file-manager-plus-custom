@@ -40,7 +40,11 @@ class FileBrowserActivity : AppCompatActivity() {
     private var currentDir: File = Util.extRoot
     private val selected = LinkedHashMap<String, Node>()
     private var actionMode: ActionMode? = null
+    private var loadJob: Job? = null
     private var searchJob: Job? = null
+    private var searchActive = false
+    private val displayGuard = DisplayRequestGuard()
+    private var pendingHideSearchRunnable: Runnable? = null
     private var pendingMove = false
     private var fullList: List<Node> = emptyList()
     private var query = ""
@@ -252,29 +256,54 @@ class FileBrowserActivity : AppCompatActivity() {
     }
 
     private fun load(dir: File) {
-        currentDir = dir
-        supportActionBar?.title = when (mode) {
+        val targetDir = dir
+        val targetMode = mode
+        val showHidden = Prefs.showHidden
+        val sortKey = Prefs.sortKey
+        val sortAsc = Prefs.sortAsc
+        val req = displayGuard.begin(
+            DisplayRequestKey(targetDir.absolutePath, targetMode, showHidden, sortKey, sortAsc, query, isSearch = false)
+        )
+        loadJob?.cancel()
+        searchJob?.cancel()
+        searchActive = false
+        hideSearchProgress()
+
+        currentDir = targetDir
+        supportActionBar?.title = when (targetMode) {
             MODE_PICK -> getString(R.string.select_folder)
-            else -> dir.name.ifEmpty { getString(R.string.app_name) }
+            else -> targetDir.name.ifEmpty { getString(R.string.app_name) }
         }
-        supportActionBar?.subtitle = dir.absolutePath
+        supportActionBar?.subtitle = targetDir.absolutePath
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
-        lifecycleScope.launch {
-            val items = when (mode) {
+        loadJob = lifecycleScope.launch {
+            val items = when (targetMode) {
                 MODE_FAVS -> withContext(Dispatchers.IO) {
                     Prefs.favorites(this@FileBrowserActivity).sorted().map { Node(File(it)) }
                 }
                 else -> {
-                    val c = DirCache.get(dir.absolutePath)
+                    val c = DirCache.get(targetDir.absolutePath)
                     if (c != null) c
-                    else listDirAsync(dir, Prefs.showHidden, Prefs.sortKey, Prefs.sortAsc)
-                        .also { DirCache.put(dir.absolutePath, it) }
+                    else listDirAsync(targetDir, showHidden, sortKey, sortAsc)
+                        .also {
+                            if (displayGuard.shouldApply(req)) {
+                                DirCache.put(targetDir.absolutePath, it)
+                            }
+                        }
                 }
             }
+            if (!displayGuard.shouldApply(req) || isFinishing || isDestroyed) return@launch
             fullList = items
             applyQuery()
             updatePasteBar()
         }
+    }
+
+    private fun hideSearchProgress() {
+        val sp = findViewById<TextView>(R.id.searchProgress) ?: return
+        pendingHideSearchRunnable?.let { sp.removeCallbacks(it) }
+        pendingHideSearchRunnable = null
+        sp.visibility = View.GONE
     }
 
     private fun applyQuery() {
@@ -680,24 +709,48 @@ class FileBrowserActivity : AppCompatActivity() {
     }
 
     private fun recursiveSearch(q: String) {
+        val targetDir = currentDir
+        val req = displayGuard.begin(
+            DisplayRequestKey(targetDir.absolutePath, mode, Prefs.showHidden, Prefs.sortKey, Prefs.sortAsc, q, isSearch = true)
+        )
+        loadJob?.cancel()
         searchJob?.cancel()
+        searchActive = true
         val sp = findViewById<TextView>(R.id.searchProgress)
+        pendingHideSearchRunnable?.let { sp.removeCallbacks(it) }
+        pendingHideSearchRunnable = null
         sp.visibility = View.VISIBLE
         sp.text = "検索中..."
         searchJob = lifecycleScope.launch {
             val out = withContext(Dispatchers.IO) {
-                val raw = FmCore.search(currentDir.absolutePath, q, 3000)
+                val raw = FmCore.search(targetDir.absolutePath, q, 3000)
+                if (!displayGuard.shouldApply(req)) return@withContext null
                 FmCore.parseEntries(raw).mapNotNull { f ->
                     if (f.size < 4) return@mapNotNull null
                     val file = File(FmCore.unesc(f[1]))
                     Node(file, file.isDirectory, f[2].toLongOrNull() ?: 0L, f[3].toLongOrNull() ?: 0L)
                 }
             }
+            if (out == null || !displayGuard.shouldApply(req) || isFinishing || isDestroyed) return@launch
             fullList = out
             adapter.submitList(out)
+            findViewById<View>(R.id.empty).visibility = if (out.isEmpty()) View.VISIBLE else View.GONE
             sp.text = "${out.size}件"
-            sp.postDelayed({ sp.visibility = View.GONE }, 1200)
+            val r = Runnable {
+                if (displayGuard.shouldApply(req) && !isFinishing && !isDestroyed) {
+                    sp.visibility = View.GONE
+                }
+            }
+            pendingHideSearchRunnable = r
+            sp.postDelayed(r, 1200)
         }
+    }
+
+    override fun onDestroy() {
+        loadJob?.cancel()
+        searchJob?.cancel()
+        hideSearchProgress()
+        super.onDestroy()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -710,8 +763,13 @@ class FileBrowserActivity : AppCompatActivity() {
             }
 
             override fun onQueryTextChange(q: String?): Boolean {
-                query = q ?: ""
-                applyQuery()
+                val next = q ?: ""
+                query = next
+                if (next.isEmpty() && searchActive) {
+                    load(currentDir)
+                } else {
+                    applyQuery()
+                }
                 return true
             }
         })
@@ -816,4 +874,37 @@ private class FileVH(v: View) : RecyclerView.ViewHolder(v) {
     val name: TextView = v.findViewById(R.id.name)
     val sub: TextView = v.findViewById(R.id.sub)
     val check: View = v.findViewById(R.id.check)
+}
+
+internal data class DisplayRequestKey(
+    val dirPath: String,
+    val mode: Int,
+    val showHidden: Boolean,
+    val sortKey: Int,
+    val sortAsc: Boolean,
+    val query: String,
+    val isSearch: Boolean
+)
+
+internal data class DisplayRequestToken(
+    val gen: Int,
+    val key: DisplayRequestKey
+)
+
+internal class DisplayRequestGuard {
+    @Volatile
+    private var currentGen = 0
+
+    @Volatile
+    private var currentKey: DisplayRequestKey? = null
+
+    @Synchronized
+    fun begin(key: DisplayRequestKey): DisplayRequestToken {
+        val gen = ++currentGen
+        currentKey = key
+        return DisplayRequestToken(gen, key)
+    }
+
+    fun shouldApply(token: DisplayRequestToken): Boolean =
+        token.gen == currentGen && token.key == currentKey
 }
