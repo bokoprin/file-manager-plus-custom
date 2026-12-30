@@ -113,10 +113,12 @@ object ThumbEngine {
 
     private val prefetchQueue = LinkedBlockingDeque<Runnable>()
     private val prefetchExec = ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS, prefetchQueue)
+    private val prefetchInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val packWriter = Executors.newSingleThreadExecutor()
     private val warmExec = Executors.newFixedThreadPool(4)
     private val exifMissStreak = AtomicInteger(0)
     private val exifProbeCounter = AtomicInteger(0)
+    private val MAX_PREFETCH_QUEUE = 256
 
     private fun shouldTryExif(): Boolean {
         if (exifMissStreak.get() < 12) return true
@@ -299,39 +301,50 @@ object ThumbEngine {
 
     private val cropRectLocal = ThreadLocal.withInitial { Rect() }
 
-    private fun saveUltraAndMicro(hash: Long, src: Bitmap): Boolean {
-        if (src.isRecycled || src.width <= 0 || src.height <= 0) return false
+    const val SAVE_ULTRA_OK = 1
+    const val SAVE_MICRO_OK = 2
+
+    private fun saveUltraAndMicroFlags(hash: Long, src: Bitmap): Int {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return 0
         return try {
             val side = minOf(src.width, src.height)
             val sx = (src.width - side) / 2
             val sy = (src.height - side) / 2
             val crop = cropRectLocal.get()!!.apply { set(sx, sy, sx + side, sy + side) }
 
-            val uBmp = ultraScratchBmp.get() ?: return false
-            val uBuf = ultraScratchBuf.get() ?: return false
-            val uCanvas = ultraScratchCanvas.get() ?: Canvas(uBmp).also { ultraScratchCanvas.set(it) }
-            val uWrap = ultraScratchBufWrap.get() ?: ByteBuffer.wrap(uBuf).also { ultraScratchBufWrap.set(it) }
+            var flags = 0
+            val uBmp = ultraScratchBmp.get()
+            val uBuf = ultraScratchBuf.get()
             val needClear = src.hasAlpha()
-            if (needClear) uCanvas.drawColor(Color.BLACK)
-            uCanvas.drawBitmap(src, crop, ultraRect, thumbPaint)
-            uWrap.clear()
-            uBmp.copyPixelsToBuffer(uWrap)
-            val okU = FmCore.ultraPutHash(hash, uBuf)
+            if (uBmp != null && uBuf != null) {
+                val uCanvas = ultraScratchCanvas.get() ?: Canvas(uBmp).also { ultraScratchCanvas.set(it) }
+                val uWrap = ultraScratchBufWrap.get() ?: ByteBuffer.wrap(uBuf).also { ultraScratchBufWrap.set(it) }
+                if (needClear) uCanvas.drawColor(Color.BLACK)
+                uCanvas.drawBitmap(src, crop, ultraRect, thumbPaint)
+                uWrap.clear()
+                uBmp.copyPixelsToBuffer(uWrap)
+                if (FmCore.ultraPutHash(hash, uBuf)) flags = flags or SAVE_ULTRA_OK
+            }
 
-            val mBmp = microScratchBmp.get() ?: return false
-            val mBuf = microScratchBuf.get() ?: return false
-            val mCanvas = microScratchCanvas.get() ?: Canvas(mBmp).also { microScratchCanvas.set(it) }
-            val mWrap = microScratchBufWrap.get() ?: ByteBuffer.wrap(mBuf).also { microScratchBufWrap.set(it) }
-            if (needClear) mCanvas.drawColor(Color.BLACK)
-            mCanvas.drawBitmap(src, crop, microRect, thumbPaint)
-            mWrap.clear()
-            mBmp.copyPixelsToBuffer(mWrap)
-            val okM = FmCore.microPutHash(hash, mBuf)
-            okU && okM
+            val mBmp = microScratchBmp.get()
+            val mBuf = microScratchBuf.get()
+            if (mBmp != null && mBuf != null) {
+                val mCanvas = microScratchCanvas.get() ?: Canvas(mBmp).also { microScratchCanvas.set(it) }
+                val mWrap = microScratchBufWrap.get() ?: ByteBuffer.wrap(mBuf).also { microScratchBufWrap.set(it) }
+                if (needClear) mCanvas.drawColor(Color.BLACK)
+                mCanvas.drawBitmap(src, crop, microRect, thumbPaint)
+                mWrap.clear()
+                mBmp.copyPixelsToBuffer(mWrap)
+                if (FmCore.microPutHash(hash, mBuf)) flags = flags or SAVE_MICRO_OK
+            }
+            flags
         } catch (_: Throwable) {
-            false
+            0
         }
     }
+
+    private fun saveUltraAndMicro(hash: Long, src: Bitmap): Boolean =
+        saveUltraAndMicroFlags(hash, src) != 0
 
     private fun saveMicroIfNeeded(key: String, src: Bitmap): Boolean =
         saveUltraAndMicro(fnv1a64(key), src)
@@ -340,6 +353,7 @@ object ThumbEngine {
         appCtx: Context,
         mode: Int,
         row: MediaRow,
+        allowDuringFastScroll: Boolean = false,
         onDone: (ok: Boolean, discarded: Boolean) -> Unit
     ) {
         val id = thumbIdentity(mode, row)
@@ -360,7 +374,11 @@ object ThumbEngine {
             override fun run() {
                 var ok = false
                 try {
-                    if (fastScrolling) return
+                    if (fastScrolling && !allowDuringFastScroll) {
+                        doneCalled = true
+                        onDone(false, true)
+                        return
+                    }
                     if ((FmCore.thumbCacheFlags(hash) and 3) == 3) {
                         ok = true
                         return
@@ -369,7 +387,8 @@ object ThumbEngine {
                     if (packBytes != null && packBytes.isNotEmpty()) {
                         val bmp = decodePackBytes(packBytes, MICRO_DIM)
                         if (bmp != null) {
-                            ok = saveUltraAndMicro(hash, bmp)
+                            // P2: 片方成功（SAVE_ULTRA_OK or SAVE_MICRO_OK）でも失敗扱いにしない
+                            ok = saveUltraAndMicroFlags(hash, bmp) != 0
                             return
                         }
                     }
@@ -384,15 +403,21 @@ object ThumbEngine {
                             exifMissStreak.set(0)
                             exifProbeCounter.set(0)
                             val oriented = applyExifIfNeeded(row.path, decoded)
-                            ok = saveUltraAndMicro(hash, oriented)
+                            ok = saveUltraAndMicroFlags(hash, oriented) != 0
                             return
                         }
                         exifMissStreak.updateAndGet { minOf(it + 1, 12) }
                     }
                     val bmp = decodeDirect(appCtx, mode, uri, row.path, MICRO_DIM)
                     if (bmp != null) {
-                        ok = saveUltraAndMicro(hash, bmp)
-                        bmp.recycle()
+                        val saveFlags = saveUltraAndMicroFlags(hash, bmp)
+                        ok = saveFlags != 0
+                        // ディスク満杯等で両方書込不可でも、RAMキャッシュには残して表示を継続する
+                        if (saveFlags == 0) {
+                            l1Cache.put(l1Key(key, MICRO_DIM), bmp)
+                        } else {
+                            bmp.recycle()
+                        }
                     }
                 } catch (_: Throwable) {
                 } finally {
@@ -428,20 +453,35 @@ object ThumbEngine {
         }
     }
 
-    fun prefetch(ctx: Context, items: List<ThumbPrefetchItem>, replaceQueue: Boolean = false) {
+    fun prefetch(
+        ctx: Context,
+        items: List<ThumbPrefetchItem>,
+        replaceQueue: Boolean = false,
+        onItemDone: ((key: String, ok: Boolean) -> Unit)? = null
+    ) {
         if (fastScrolling || items.isEmpty()) return
         if (replaceQueue) {
             prefetchGen.incrementAndGet()
             prefetchQueue.clear()
+            prefetchInFlight.clear()
         }
         val gen = generation.get()
         val pGen = prefetchGen.get()
         val appCtx = ctx.applicationContext
         for (it in items) {
-            if (l1Cache.get(l1Key(it.key, it.targetSize)) != null) continue
+            val mk = l1Key(it.key, it.targetSize)
+            if (l1Cache.get(mk) != null) continue
+            if (prefetchQueue.size >= MAX_PREFETCH_QUEUE) break
+            if (!prefetchInFlight.add(mk)) continue
             prefetchExec.execute {
-                if (fastScrolling || gen != generation.get() || pGen != prefetchGen.get()) return@execute
-                decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path, it.targetSize)
+                var ok = false
+                try {
+                    if (fastScrolling || gen != generation.get() || pGen != prefetchGen.get()) return@execute
+                    ok = decodeOrFetch(appCtx, it.key, it.mode, it.uri, it.path, it.targetSize) != null
+                } finally {
+                    prefetchInFlight.remove(mk)
+                    onItemDone?.invoke(it.key, ok)
+                }
             }
         }
     }

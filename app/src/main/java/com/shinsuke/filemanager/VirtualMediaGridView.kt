@@ -57,6 +57,11 @@ class VirtualMediaGridView @JvmOverloads constructor(
         private val batchHashes = LongArray(slotsPerPage)
         private val batchSlots = IntArray(slotsPerPage)
         private val hitMask = ByteArray(slotsPerPage)
+        private val directBuf: java.nio.ByteBuffer = java.nio.ByteBuffer
+            .allocateDirect(slotsPerPage * tileDim * tileDim * 2)
+            .order(java.nio.ByteOrder.nativeOrder())
+        private val rowBytesBuf = ShortArray(tileDim)
+        private val pagePixelsBuf = ShortArray(pageDim * pageDim)
 
         @Synchronized
         fun clear() {
@@ -128,33 +133,47 @@ class VirtualMediaGridView @JvmOverloads constructor(
                     }
                 }
 
-                val hits = synchronized(pageLocks[pageIdx]) {
-                    var bmp = pages[pageIdx]
-                    if (bmp == null || bmp.isRecycled) {
-                        bmp = Bitmap.createBitmap(pageDim, pageDim, Bitmap.Config.RGB_565)
-                        pages[pageIdx] = bmp
-                    }
-                    for (i in 0 until count) {
-                        batchHashes[i] = hashes[idx + i]
-                        batchSlots[i] = slotBuf[i]
-                    }
-                    if (count < slotsPerPage) {
-                        java.util.Arrays.fill(batchSlots, count, slotsPerPage, -1)
-                    }
-                    val hCnt = FmCore.fillAtlasFromMmap(batchHashes, batchSlots, bmp, tileDim, hitMask)
-                    for (i in 0 until count) {
-                        if (hitMask[i].toInt() == 0) continue
-                        val slotInPage = batchSlots[i]
-                        val absSlot = pageBase + slotInPage
-                        val oldHash = slotToHash[absSlot]
-                        if (oldHash != 0L) {
-                            hashToLoc.remove(oldHash, (pageIdx shl 8) or slotInPage)
+                for (i in 0 until count) {
+                    batchHashes[i] = hashes[idx + i]
+                    batchSlots[i] = slotBuf[i]
+                }
+                // P1-D-2: mmap 読み出しを pageLock の外で実施し、描画スレッドとのロック競合を回避
+                directBuf.clear()
+                val hCnt = FmCore.fillDirectBufferFromMmapCount(batchHashes, count, tileDim, directBuf, hitMask)
+                val hits = if (hCnt > 0) {
+                    val tileBytes = tileDim * tileDim * 2
+                    synchronized(pageLocks[pageIdx]) {
+                        var bmp = pages[pageIdx]
+                        if (bmp == null || bmp.isRecycled) {
+                            bmp = Bitmap.createBitmap(pageDim, pageDim, Bitmap.Config.RGB_565)
+                            pages[pageIdx] = bmp
                         }
-                        val h = batchHashes[i]
-                        slotToHash[absSlot] = h
-                        hashToLoc[h] = (pageIdx shl 8) or slotInPage
+                        bmp.copyPixelsToBuffer(java.nio.ShortBuffer.wrap(pagePixelsBuf))
+                        val sb = directBuf.asShortBuffer()
+                        for (i in 0 until count) {
+                            if (hitMask[i].toInt() == 0) continue
+                            val slotInPage = batchSlots[i]
+                            val sx = (slotInPage % cols) * tileDim
+                            val sy = (slotInPage / cols) * tileDim
+                            sb.position(i * tileDim * tileDim)
+                            for (ry in 0 until tileDim) {
+                                sb.get(rowBytesBuf, 0, tileDim)
+                                System.arraycopy(rowBytesBuf, 0, pagePixelsBuf, (sy + ry) * pageDim + sx, tileDim)
+                            }
+                            val absSlot = pageBase + slotInPage
+                            val oldHash = slotToHash[absSlot]
+                            if (oldHash != 0L) {
+                                hashToLoc.remove(oldHash, (pageIdx shl 8) or slotInPage)
+                            }
+                            val h = batchHashes[i]
+                            slotToHash[absSlot] = h
+                            hashToLoc[h] = (pageIdx shl 8) or slotInPage
+                        }
+                        bmp.copyPixelsFromBuffer(java.nio.ShortBuffer.wrap(pagePixelsBuf))
+                        hCnt
                     }
-                    hCnt
+                } else {
+                    0
                 }
                 if (hits > 0) {
                     totalHits += hits
@@ -193,6 +212,8 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private var scrollDir = 0
     private val scroller = OverScroller(context)
     @Volatile private var highSpeed = false
+    @Volatile private var isTouching = false
+    @Volatile private var isExternalFast = false
     private var isPinching = false
     private var wasMultiTouch = false
     private var pinchScale = 1f
@@ -203,8 +224,15 @@ class VirtualMediaGridView @JvmOverloads constructor(
     private val windowRef = AtomicReference<VisibleWindow?>(null)
     private val wakeSem = Semaphore(1)
     private val destroyed = AtomicBoolean(false)
-    private val inFlightDecodes = ConcurrentHashMap.newKeySet<Long>()
+    private val inFlightDecodes = ConcurrentHashMap<Long, Any>()
     private val failedHashes = ConcurrentHashMap.newKeySet<Long>()
+    private val hiFailedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val hiRefreshPending = AtomicBoolean(false)
+    private val hiRefreshRunnable = Runnable {
+        hiRefreshPending.set(false)
+        postInvalidateOnAnimation()
+        signalLoader()
+    }
 
     private val tier0 = AtlasPool(tileDim = 32, maxPages = 16)
     private val tier1 = AtlasPool(tileDim = 64, maxPages = 12)
@@ -282,14 +310,47 @@ class VirtualMediaGridView @JvmOverloads constructor(
                 }
                 val from = (w.firstIdx - padBefore).coerceAtLeast(0)
                 val to = (w.lastIdx + padAfter).coerceAtMost(snapshot.size - 1)
+                val visStart = w.firstIdx.coerceIn(0, snapshot.size - 1)
+                val visEnd = w.lastIdx.coerceIn(visStart, snapshot.size - 1)
 
+                // P1-D-1: 可視範囲 → 進行方向先読み → 逆方向少数行 の順で投入
                 needTier0Buf.clear()
-                for (i in from..to) {
+                for (i in visStart..visEnd) {
                     if (w.gen != dataGen.get()) break
                     val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                     val h = ThumbEngine.thumbHash(mode, item.row)
-                    if (!tier0.contains(h) && !tier1.contains(h)) {
-                        needTier0Buf.add(h)
+                    if (!tier0.contains(h) && !tier1.contains(h)) needTier0Buf.add(h)
+                }
+                if (needTier0Buf.isNotEmpty() && w.gen == dataGen.get()) {
+                    val hits = tier0.fillBatch(needTier0Buf)
+                    if (hits > 0) postInvalidateOnAnimation()
+                    needTier0Buf.clear()
+                }
+                if (w.dir >= 0) {
+                    for (i in (visEnd + 1)..to) {
+                        if (w.gen != dataGen.get()) break
+                        val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier0.contains(h) && !tier1.contains(h)) needTier0Buf.add(h)
+                    }
+                    for (i in (visStart - 1) downTo from) {
+                        if (w.gen != dataGen.get()) break
+                        val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier0.contains(h) && !tier1.contains(h)) needTier0Buf.add(h)
+                    }
+                } else {
+                    for (i in (visStart - 1) downTo from) {
+                        if (w.gen != dataGen.get()) break
+                        val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier0.contains(h) && !tier1.contains(h)) needTier0Buf.add(h)
+                    }
+                    for (i in (visEnd + 1)..to) {
+                        if (w.gen != dataGen.get()) break
+                        val item = snapshot[i] as? GridEntry.MediaItem ?: continue
+                        val h = ThumbEngine.thumbHash(mode, item.row)
+                        if (!tier0.contains(h) && !tier1.contains(h)) needTier0Buf.add(h)
                     }
                 }
                 if (needTier0Buf.isNotEmpty() && w.gen == dataGen.get()) {
@@ -318,19 +379,22 @@ class VirtualMediaGridView @JvmOverloads constructor(
                         if (w.gen != dataGen.get()) break
                         val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                         val h = ThumbEngine.thumbHash(mode, item.row)
-                        if (!tier1.contains(h) && !failedHashes.contains(h) && inFlightDecodes.add(h)) {
+                        if (!tier1.contains(h) && !failedHashes.contains(h) && !inFlightDecodes.containsKey(h)) {
                             needDecodeBuf.add(item.row)
                             if (needDecodeBuf.size >= 64) break
                         }
                     }
                     for (row in needDecodeBuf) {
                         val h = ThumbEngine.thumbHash(mode, row)
+                        val token = Any()
+                        if (inFlightDecodes.putIfAbsent(h, token) != null) continue
                         val genAtReq = w.gen
                         ThumbEngine.decodeAndCacheForAtlas(appCtx, mode, row) { ok, discarded ->
-                            inFlightDecodes.remove(h)
+                            if (!inFlightDecodes.remove(h, token)) return@decodeAndCacheForAtlas
                             if (!discarded && !ok && !highSpeed && dataGen.get() == genAtReq) {
                                 failedHashes.add(h)
                             }
+                            if (ok) postInvalidateOnAnimation()
                             signalLoader()
                         }
                     }
@@ -341,13 +405,23 @@ class VirtualMediaGridView @JvmOverloads constructor(
                             val item = snapshot[i] as? GridEntry.MediaItem ?: continue
                             val row = item.row
                             val k = ThumbEngine.thumbKey(mode, row)
-                            if (ThumbEngine.getCachedAtLeast(k, hiTarget) == null) {
+                            if (!hiFailedKeys.contains(k) && ThumbEngine.getCachedAtLeast(k, hiTarget) == null) {
                                 val uri = row.cachedUri ?: (if (row.id >= 0) Media.uriFor(row.id, mode).also { row.cachedUri = it } else null)
                                 hiItems.add(ThumbPrefetchItem(k, mode, uri, row.path, hiTarget))
                                 if (hiItems.size >= 16) break
                             }
                         }
-                        if (hiItems.isNotEmpty()) ThumbEngine.prefetch(appCtx, hiItems)
+                        if (hiItems.isNotEmpty()) {
+                            val genAtReq = w.gen
+                            ThumbEngine.prefetch(appCtx, hiItems) { key, ok ->
+                                if (dataGen.get() != genAtReq) return@prefetch
+                                if (!ok) {
+                                    hiFailedKeys.add(key)
+                                } else if (hiRefreshPending.compareAndSet(false, true)) {
+                                    postOnAnimation(hiRefreshRunnable)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -470,6 +544,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
         dataGen.incrementAndGet()
         inFlightDecodes.clear()
         failedHashes.clear()
+        hiFailedKeys.clear()
         scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
         updateVisibleWindow()
         invalidate()
@@ -485,12 +560,14 @@ class VirtualMediaGridView @JvmOverloads constructor(
         tier1.clear()
         inFlightDecodes.clear()
         failedHashes.clear()
+        hiFailedKeys.clear()
         dataGen.incrementAndGet()
         updateVisibleWindow()
         invalidate()
     }
 
     fun setExternalFastScrolling(fast: Boolean) {
+        isExternalFast = fast
         setHighSpeedMode(fast)
         if (!fast) {
             updateVisibleWindow()
@@ -606,6 +683,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            isTouching = true
             isPinching = false
             wasMultiTouch = false
             pinchScale = 1f
@@ -621,6 +699,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
             if (event.actionMasked == MotionEvent.ACTION_UP ||
                 event.actionMasked == MotionEvent.ACTION_CANCEL
             ) {
+                isTouching = false
                 isPinching = false
                 wasMultiTouch = false
             }
@@ -630,7 +709,8 @@ class VirtualMediaGridView @JvmOverloads constructor(
         if (event.actionMasked == MotionEvent.ACTION_UP ||
             event.actionMasked == MotionEvent.ACTION_CANCEL
         ) {
-            if (scroller.isFinished && highSpeed) {
+            isTouching = false
+            if (scroller.isFinished && highSpeed && !isExternalFast) {
                 setHighSpeedMode(false)
                 updateVisibleWindow()
                 invalidate()
@@ -648,7 +728,7 @@ class VirtualMediaGridView @JvmOverloads constructor(
             updateVisibleWindow()
             onScrollChanged?.invoke()
             postInvalidateOnAnimation()
-        } else if (highSpeed && !isPinching) {
+        } else if (highSpeed && !isPinching && !isTouching && !isExternalFast) {
             scrollDir = 0
             setHighSpeedMode(false)
             updateVisibleWindow()
@@ -740,6 +820,8 @@ class VirtualMediaGridView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(hiRefreshRunnable)
+        hiRefreshPending.set(false)
         setHighSpeedMode(false)
         destroyed.set(true)
         wakeSem.release()
