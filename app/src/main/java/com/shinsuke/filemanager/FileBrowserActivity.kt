@@ -270,6 +270,7 @@ class FileBrowserActivity : AppCompatActivity() {
         searchJob?.cancel()
         searchActive = false
         lastSearchQuery = ""
+        dirList = emptyList()
         hideSearchProgress()
 
         currentDir = targetDir
